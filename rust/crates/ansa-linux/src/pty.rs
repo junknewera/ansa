@@ -55,6 +55,32 @@ pub struct CleanupOutcome {
     pub error: Option<String>,
 }
 
+/// CPU ticks and disk bytes keyed by pid and Linux process start time.
+#[derive(Default)]
+pub struct ForegroundUsage(std::collections::BTreeMap<(u32, u64), (u64, Option<u64>)>);
+
+impl ForegroundUsage {
+    pub fn delta(&self, previous: &Self) -> (Option<u64>, Option<u64>) {
+        let mut cpu = None;
+        let mut disk = None;
+        for (id, (ticks, bytes)) in &self.0 {
+            if let Some((old_ticks, old_bytes)) = previous.0.get(id) {
+                cpu = Some(
+                    cpu.unwrap_or(0u64)
+                        .saturating_add(ticks.saturating_sub(*old_ticks)),
+                );
+                if let (Some(now), Some(old)) = (bytes, old_bytes) {
+                    disk = Some(
+                        disk.unwrap_or(0u64)
+                            .saturating_add(now.saturating_sub(*old)),
+                    );
+                }
+            }
+        }
+        (cpu, disk)
+    }
+}
+
 pub struct PtySession {
     master: OwnedFd,
     child: Child,
@@ -246,6 +272,70 @@ impl PtySession {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Sample only members of this PTY's current foreground process group.
+    /// Missing procfs counters are unavailable observations, never zero activity.
+    pub fn foreground_usage(&self) -> Option<ForegroundUsage> {
+        let group = rustix::termios::tcgetpgrp(&self.master)
+            .ok()?
+            .as_raw_nonzero()
+            .get() as u32;
+        let mut usage = ForegroundUsage::default();
+        // Follow just the shell's jobs and the foreground group, never scan
+        // every process on the host. Sampling yields after a short part of
+        // one display tick so it cannot delay a PTY control request.
+        let until = Instant::now() + Duration::from_millis(10);
+        let mut pending = vec![self.id(), group];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(pid) = pending.pop() {
+            if Instant::now() >= until {
+                break;
+            }
+            if !visited.insert(pid) {
+                continue;
+            }
+            let Ok(stat) = read_small(&format!("/proc/{pid}/stat"), 8192) else {
+                continue;
+            };
+            let boundary = stat.windows(2).rposition(|s| s == b") ")?;
+            let tail = std::str::from_utf8(&stat[boundary + 2..]).ok()?;
+            let fields: Vec<_> = tail.split_ascii_whitespace().collect();
+            let number = |index: usize| fields.get(index)?.parse::<u64>().ok();
+            if number(3)? != u64::from(self.id()) {
+                continue;
+            }
+            if pid == self.id() || number(2)? == u64::from(group) {
+                if let Ok(bytes) = read_small(&format!("/proc/{pid}/task/{pid}/children"), 8192)
+                    && let Ok(children) = std::str::from_utf8(&bytes)
+                {
+                    pending.extend(
+                        children
+                            .split_ascii_whitespace()
+                            .filter_map(|v| v.parse::<u32>().ok()),
+                    );
+                }
+            }
+            if number(2)? != u64::from(group) {
+                continue;
+            }
+            let cpu = number(11)?.saturating_add(number(12)?);
+            let disk = read_small(&format!("/proc/{pid}/io"), 4096)
+                .ok()
+                .and_then(|io| {
+                    let io = std::str::from_utf8(&io).ok()?;
+                    let counter = |name: &str| {
+                        io.lines()
+                            .find_map(|line| line.strip_prefix(name))?
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                    };
+                    Some(counter("read_bytes:")?.saturating_add(counter("write_bytes:")?))
+                });
+            usage.0.insert((pid, number(19)?), (cpu, disk));
+        }
+        (!usage.0.is_empty()).then_some(usage)
     }
 
     pub fn foreground_is_shell(&self) -> bool {

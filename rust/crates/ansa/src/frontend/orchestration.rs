@@ -328,7 +328,7 @@ pub(super) fn latest_action(receipt: &ChildAttempt) -> Option<String> {
         "list_directory" => "List",
         "read_file" => "Read",
         "search_files" => "Search",
-        "edit_file" => "Edit",
+        "edit_file" | "edit_file_batch" => "Edit",
         _ => name,
     };
     Some(target.map_or_else(|| label.into(), |path| format!("{label} {path}")))

@@ -17,6 +17,10 @@ use std::{path::Path, sync::Arc};
 const ARG_BYTES: usize = 16 * 1024;
 const OUTPUT_BYTES: usize = 120 * 1024;
 const LEGACY_FILE_BYTES: usize = 64 * 1024;
+// Each preimage can scan the existing 1 MiB file. Keep a single batch
+// within 32 file scans; larger sets can be submitted as separate batches.
+const MAX_BATCH_EDITS: usize = 32;
+const BATCH_REVISION: &str = "ansa_edit_batch_v1";
 const REVISION: &str = "ansa_edit_v2";
 const LEGACY_REVISION: &str = "ansa_edit_v1";
 const LEGACY_DESCRIPTION: &str = "Replace exactly one old_text occurrence in a regular UTF-8 file. To create a new file, use empty old_text; the path must not exist. Read the file first. Files are limited to 64 KiB, old_text/new_text to 16 KiB each; a complete before/after result must fit 120 KiB. Dotenv, credentials, links and ansa state are excluded. instruction_token identifies applicable AGENTS.md instructions.";
@@ -40,6 +44,7 @@ fn rejection(code: &str) -> Outcome {
         | "file_missing"
         | "file_preimage_missing"
         | "file_preimage_ambiguous"
+        | "file_edits_overlap"
         | "file_edit_no_change"
         | "file_changed"
         | "file_edit_limit"
@@ -73,14 +78,14 @@ fn unknown() -> Outcome {
 impl Host {
     #[cfg(test)]
     fn edit(&self, args: &Json, stop: &Cancel) -> Outcome {
-        self.edit_owned(args, stop, &sha256(args.dump().as_bytes()), false)
+        self.edit_owned(args, stop, &sha256(args.dump().as_bytes()), REVISION)
     }
 
-    fn edit_owned(&self, args: &Json, stop: &Cancel, operation: &str, legacy: bool) -> Outcome {
+    fn edit_owned(&self, args: &Json, stop: &Cancel, operation: &str, revision: &str) -> Outcome {
         if stop.cancelled() {
             return Outcome::not_started();
         }
-        self.edit_checked(args, stop, operation, legacy)
+        self.edit_checked(args, stop, operation, revision)
             .unwrap_or_else(rejection)
     }
 
@@ -89,8 +94,9 @@ impl Host {
         args: &Json,
         stop: &Cancel,
         operation: &str,
-        legacy: bool,
+        revision: &str,
     ) -> Result<Outcome> {
+        let legacy = revision == LEGACY_REVISION;
         let text = args.text_field("path")?;
         let path = Path::new(text);
         if !path_argument(args, "path")? {
@@ -124,15 +130,16 @@ impl Host {
                 instructions.output().to_vec(),
             ));
         }
-        let old = args.text_field("old_text")?;
-        let new = args.text_field("new_text")?;
-        if old.len() > ARG_BYTES
-            || new.len() > ARG_BYTES
-            || old.contains('\0')
-            || new.contains('\0')
-        {
-            return Err("file_edit_limit");
-        }
+        let batch = revision == BATCH_REVISION;
+        let fragments: Vec<&Json> = if batch {
+            let edits = args.field("edits")?.elements()?;
+            if edits.is_empty() || edits.len() > MAX_BATCH_EDITS {
+                return Err("file_edit_limit");
+            }
+            edits.iter().collect()
+        } else {
+            vec![args]
+        };
         let mut workspace = self.workspace_writer(path.parent().ok_or("file_path")?)?;
         let snapshot = ansa_linux::file_edit::Snapshot::open_in(&path, workspace.directory())?;
         let maximum = if legacy {
@@ -152,34 +159,88 @@ impl Host {
         if stop.cancelled() {
             return Ok(Outcome::not_started());
         }
-        let start = if old.is_empty() {
-            if existed {
-                return Err("file_already_exists");
+        // Resolve every preimage against the same snapshot. A later replacement
+        // may neither match text inserted by an earlier one nor overlap it.
+        let mut replacements = Vec::with_capacity(fragments.len());
+        let mut removed = 0;
+        let mut inserted = 0;
+        for fragment in fragments {
+            if stop.cancelled() {
+                return Ok(Outcome::not_started());
             }
-            0
-        } else {
-            if !existed {
-                return Err("file_missing");
+            let old = fragment.text_field("old_text")?;
+            let new = fragment.text_field("new_text")?;
+            if old.len() > ARG_BYTES
+                || new.len() > ARG_BYTES
+                || old.contains('\0')
+                || new.contains('\0')
+            {
+                return Err("file_edit_limit");
             }
-            let start = before.find(old).ok_or("file_preimage_missing")?;
-            let next = start + old.chars().next().expect("nonempty preimage").len_utf8();
-            if before[next..].contains(old) {
-                return Err("file_preimage_ambiguous");
-            }
-            if old == new {
-                return Err("file_edit_no_change");
-            }
-            start
-        };
-        let length = before.len() - old.len() + new.len();
+            let start = if old.is_empty() {
+                if batch {
+                    return Err("file_preimage_missing");
+                }
+                if existed {
+                    return Err("file_already_exists");
+                }
+                0
+            } else {
+                if !existed {
+                    return Err("file_missing");
+                }
+                let start = before.find(old).ok_or("file_preimage_missing")?;
+                let next = start + old.chars().next().expect("nonempty preimage").len_utf8();
+                if before[next..].contains(old) {
+                    return Err("file_preimage_ambiguous");
+                }
+                if old == new {
+                    return Err("file_edit_no_change");
+                }
+                start
+            };
+            replacements.push((start, old, new));
+            removed += old.len();
+            inserted += new.len();
+        }
+        replacements.sort_unstable_by_key(|&(start, _, _)| start);
+        if replacements
+            .windows(2)
+            .any(|pair| pair[0].0 + pair[0].1.len() > pair[1].0)
+        {
+            return Err("file_edits_overlap");
+        }
+        let length = before.len() - removed + inserted;
         if length > maximum {
             return Err("file_edit_limit");
         }
         let mut after = String::with_capacity(length);
-        after.push_str(&before[..start]);
-        after.push_str(new);
-        after.push_str(&before[start + old.len()..]);
-        let output = edit_receipt(&path, before, &after, start, old, new, legacy)?;
+        let mut end = 0;
+        for &(start, old, new) in &replacements {
+            after.push_str(&before[end..start]);
+            after.push_str(new);
+            end = start + old.len();
+        }
+        after.push_str(&before[end..]);
+        if batch && after == before {
+            return Err("file_edit_no_change");
+        }
+        let output = if batch {
+            Json::object(vec![
+                ("path", s(path_text(&path)?)?),
+                ("applied", b(true)),
+                (
+                    "offsets",
+                    Json::array(replacements.iter().map(|r| n(r.0)).collect())?,
+                ),
+                ("before_hash", s(&sha256(before.as_bytes()))?),
+                ("after_hash", s(&sha256(after.as_bytes()))?),
+            ])?
+            .dump()
+        } else {
+            let (start, old, new) = replacements[0];
+            edit_receipt(&path, before, &after, start, old, new, legacy)?
+        };
         workspace.begin(operation)?;
         let published = snapshot.publish(after.as_bytes(), || stop.cancelled());
         if published != Err(ansa_linux::file_edit::Failure::Unknown) {
@@ -257,33 +318,77 @@ fn edit_receipt(
 }
 
 pub(crate) fn register(registry: &mut Registry, host: Arc<Host>) -> Result<()> {
-    registry.register_with_policy(Definition {
-        descriptor: Descriptor {
+    let single = Descriptor {
             name: "edit_file".into(),
             description: "Replace exactly one old_text occurrence in a regular UTF-8 file up to 1 MiB. To create a new file, use empty old_text; the path must not exist. Read the file first. Keep old_text and new_text within 16 KiB each. Results include whole-file SHA-256 values and either complete before/after text or the changed fragment and its byte offset. Dotenv, credentials, links and ansa state are excluded. instruction_token identifies applicable AGENTS.md instructions.".into(),
             revision: REVISION.into(),
             schema: schema(&[("path", "string"), ("old_text", "string"), ("new_text", "string")])?,
-        },
-        validator: Arc::new(|args| edit_argument_hint(args).is_none()),
-        // The legacy no-journal executor cannot publish a file.
-        executor: Arc::new(|_| rejection("durable_checkpoint_required")),
-    }, Policy {
-        argument_hint: Some(Arc::new(edit_argument_hint)),
-        requires_journal: true,
-        read_only: false,
-        invoke: Some(Arc::new(move |invocation, stop| match invocation.save() {
-            Ok(exact) => host.edit_owned(
-                &invocation.arguments,
-                stop,
-                &sha256(exact.dump().as_bytes()),
-                invocation.revision == LEGACY_REVISION,
-            ),
-            Err(code) => rejection(code),
-        })),
-        // An interrupted publication has no safely replayable external effect.
-        // The canonical pending intent remains unknown until reconciliation.
-        recover: Some(Arc::new(|_| Ok(None))),
-    })
+        };
+    let batch_schema = schema(&[("path", "string"), ("edits", "array")])?;
+    let properties = batch_schema.field("properties")?.with("edits", Json::parse(
+        r#"{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}"#)?)?;
+    let batch = Descriptor {
+        name: "edit_file_batch".into(), revision: BATCH_REVISION.into(),
+        description: "Apply 1..32 non-overlapping replacements in an existing file in one publication. Each old_text must be nonempty and unique in the original file. A missing or overlapping preimage rejects every edit. Split larger sets into smaller batches. Same path, size and instruction_token rules as edit_file. Returns offsets in original file order and whole-file hashes.".into(),
+        schema: batch_schema.with("properties", properties)?,
+    };
+    for descriptor in [single, batch] {
+        let host = host.clone();
+        let hint = if descriptor.revision == BATCH_REVISION {
+            batch_argument_hint
+        } else {
+            edit_argument_hint
+        };
+        registry.register_with_policy(
+            Definition {
+                descriptor,
+                validator: Arc::new(move |args| hint(args).is_none()),
+                // The legacy no-journal executor cannot publish a file.
+                executor: Arc::new(|_| rejection("durable_checkpoint_required")),
+            },
+            Policy {
+                argument_hint: Some(Arc::new(hint)),
+                requires_journal: true,
+                read_only: false,
+                invoke: Some(Arc::new(move |invocation, stop| match invocation.save() {
+                    Ok(exact) => host.edit_owned(
+                        &invocation.arguments,
+                        stop,
+                        &sha256(exact.dump().as_bytes()),
+                        &invocation.revision,
+                    ),
+                    Err(code) => rejection(code),
+                })),
+                // An interrupted publication has no safely replayable external effect.
+                // The canonical pending intent remains unknown until reconciliation.
+                recover: Some(Arc::new(|_| Ok(None))),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn batch_argument_hint(args: &Json) -> Option<&'static str> {
+    if !path_argument(args, "path").unwrap_or(false) {
+        return Some("Use an allowed path and its instruction_token.");
+    }
+    if !args
+        .field("edits")
+        .and_then(Json::elements)
+        .is_ok_and(|edits| {
+            !edits.is_empty()
+                && edits.len() <= MAX_BATCH_EDITS
+                && edits.iter().all(|edit| {
+                    edit.text_field("old_text").is_ok_and(|s| !s.is_empty())
+                        && fragment_argument_hint(edit).is_none()
+                })
+        })
+    {
+        return Some(
+            "Provide 1..32 replacements with a nonempty old_text. Each old_text and new_text must fit 16384 bytes and contain no NUL.",
+        );
+    }
+    None
 }
 
 fn edit_argument_hint(args: &Json) -> Option<&'static str> {
@@ -292,6 +397,10 @@ fn edit_argument_hint(args: &Json) -> Option<&'static str> {
             "Use an allowed workspace path (1..4096 bytes, no NUL) and an instruction_token of at most 64 bytes.",
         );
     }
+    fragment_argument_hint(args)
+}
+
+fn fragment_argument_hint(args: &Json) -> Option<&'static str> {
     for (field, hint) in [
         (
             "old_text",
@@ -404,6 +513,49 @@ mod tests {
             )
             .unwrap()
         }
+    }
+
+    #[test]
+    fn batch_resolves_all_fragments_before_one_publication() {
+        let root = Root::new();
+        let path = root.path();
+        let host = root.host();
+        std::fs::write(&path, "alpha beta gamma").unwrap();
+        let apply = |pairs: &[(&str, &str)]| {
+            let edits: Vec<_> = pairs
+                .iter()
+                .map(|(old, new)| serde_json::json!({"old_text":old, "new_text":new}))
+                .collect();
+            let token = root
+                .args(&host, &path, "a", "b")
+                .text_field("instruction_token")
+                .unwrap()
+                .to_owned();
+            let args = Json::parse(
+                &serde_json::json!({"path":path, "edits": edits, "instruction_token":token})
+                    .to_string(),
+            )
+            .unwrap();
+            host.edit_owned(
+                &args,
+                &Cancel::default(),
+                &sha256(args.dump().as_bytes()),
+                BATCH_REVISION,
+            )
+        };
+        for invalid in [
+            [("alpha", "one"), ("missing", "two")],
+            [("alpha", "one"), ("pha b", "two")],
+            [("alpha", "inserted"), ("inserted", "two")],
+        ] {
+            assert_eq!(apply(&invalid).execution(), Execution::Failed);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha beta gamma");
+        }
+        assert_eq!(
+            apply(&[("gamma", "3"), ("alpha", "beta"), ("beta", "2")]).execution(),
+            Execution::Succeeded
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "beta 2 3");
     }
 
     #[test]

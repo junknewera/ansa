@@ -550,18 +550,18 @@ impl Timeline {
                     event.text_field("text")?.into(),
                 );
             }
-            "side_reply" => {
+            "side_reply" | "terminal_status" => {
                 let question = self
                     .pending
                     .remove(event.text_field("command")?)
                     .ok_or("session_side_reply")?;
                 self.append("user", question, "delivered");
-                let response = codec_v1::load_response(event.field("response")?)?;
-                self.append(
-                    "assistant",
-                    codec_v1::response_text(&response)?,
-                    "delivered",
-                );
+                let answer = if event.text_field("kind")? == "terminal_status" {
+                    event.text_field("text")?.to_owned()
+                } else {
+                    codec_v1::response_text(&codec_v1::load_response(event.field("response")?)?)?
+                };
+                self.append("assistant", answer, "delivered");
             }
             kind @ ("steered" | "steer_rejected") => {
                 for command in event.field("commands")?.elements()? {
@@ -662,7 +662,10 @@ impl Timeline {
                 }
                 if !response.calls().is_empty()
                     && !self.draft
-                    && response.request().final_format().is_none()
+                    && matches!(
+                        response.request().final_format(),
+                        None | Some(crate::provider::structured::FinalFormat::ChildResult)
+                    )
                     && !self.final_text.trim().is_empty()
                 {
                     let text = std::mem::take(&mut self.final_text);

@@ -18,6 +18,8 @@ pub(in crate::frontend) struct AgentArchive {
     tail: (String, ansa_linux::journal::ReadIdentity),
     timeline: Arc<crate::session::timeline::Timeline>,
     structured: bool,
+    assignment: Option<(String, Option<crate::provider::structured::ChildResult>)>,
+    followups: Vec<Arc<crate::provider::contracts::Followup>>,
 }
 
 pub(in crate::frontend) struct AgentTranscript {
@@ -38,6 +40,18 @@ impl Factory {
         previous: Option<&AgentArchive>,
         stop: &Cancel,
     ) -> Result<Option<AgentTranscript>> {
+        Ok(self
+            .agent_archive(id, parent, previous, stop)?
+            .map(|archive| archive.page(query)))
+    }
+
+    pub(super) fn agent_archive(
+        &self,
+        id: &str,
+        parent: &str,
+        previous: Option<&AgentArchive>,
+        stop: &Cancel,
+    ) -> Result<Option<AgentArchive>> {
         use ansa_linux::journal::{ReadIdentity, ReadOnly};
         let selected = self.search_catalog()?.explicit(id)?;
         let journal = ReadOnly::open(&selected.directory).map_err(|_| "journal_directory_open")?;
@@ -93,18 +107,78 @@ impl Factory {
             },
         )?;
         let state = state.ok_or("session_missing_init")?;
-        Ok(Some(
-            AgentArchive {
-                timeline: state.timeline,
-                structured,
-                tail,
-            }
-            .page(query),
-        ))
+        let assignment = state
+            .turn
+            .as_ref()
+            .filter(|turn| {
+                structured
+                    && turn.receipt.command.0 == "assignment"
+                    && turn.receipt.turn.0 == "task"
+            })
+            .map(|turn| {
+                let report = if turn.stage == "completed" {
+                    turn.response
+                        .as_ref()
+                        .map(|response| response.child_result())
+                        .transpose()?
+                } else {
+                    None
+                };
+                Ok::<_, &'static str>((turn.receipt.state.clone(), report))
+            })
+            .transpose()?;
+        Ok(Some(AgentArchive {
+            timeline: state.timeline,
+            structured,
+            tail,
+            assignment,
+            followups: state.followups,
+        }))
     }
 }
 
 impl AgentArchive {
+    pub(super) fn observation(
+        &self,
+        id: &str,
+        cursor: usize,
+        live: bool,
+    ) -> Result<serde_json::Value> {
+        let (state, report) = self
+            .assignment
+            .as_ref()
+            .ok_or("agent_assignment_not_found")?;
+        // The same page and cursor as the inspector let the lead read every public update.
+        let page = self.timeline.page(GetTranscript {
+            before: cursor,
+            limit: 16,
+            forward: true,
+        });
+        let mut updates = Vec::new();
+        for entry in &page.entries {
+            if let Some(tool) = &entry.tool {
+                if matches!(tool.phase, ToolPhase::Finished { .. }) && !tool.continued {
+                    updates.push(serde_json::json!({"tool":tool.name,"state":tool_state(tool.phase),
+                        "output":entry.text.get(tool.content_start..).unwrap_or_default().chars().take(200).collect::<String>()}));
+                }
+            } else if matches!(entry.role.as_str(), "assistant" | "reasoning") {
+                updates.push(serde_json::json!({"role":entry.role,"text":entry.text.chars().take(400).collect::<String>()}));
+            }
+        }
+        Ok(
+            serde_json::json!({"agent_id":id,"state":state,"active":live,"updates":updates,
+            "next_cursor":page.end,"more":page.end < page.total,"report":report,
+            "clarifications": self.followups.iter().rev().take(16).map(|f| serde_json::json!({"command":f.command.0,"state":f.state})).collect::<Vec<_>>()}),
+        )
+    }
+
+    pub(super) fn delivery(&self, command: &crate::runtime::CommandId) -> Option<&str> {
+        self.followups
+            .iter()
+            .find(|message| &message.command == command)
+            .map(|message| message.state.as_str())
+    }
+
     pub(in crate::frontend) fn page(&self, query: GetTranscript) -> AgentTranscript {
         let page = self.timeline.page(query);
         let mut sections = Vec::new();
@@ -127,7 +201,7 @@ impl AgentArchive {
                         "read_file" => ("Read", true),
                         "list_directory" => ("List", true),
                         "search_files" => ("Search", true),
-                        "edit_file" => ("Edit", true),
+                        "edit_file" | "edit_file_batch" => ("Edit", true),
                         "git_snapshot" => ("Git snapshot", false),
                         "run_command" => ("Command", false),
                         name => (name, false),
@@ -298,6 +372,8 @@ mod tests {
             Timeline::load(&Json::parse(&serde_json::to_string(&rows).unwrap()).unwrap()).unwrap();
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         let archive = AgentArchive {
+            assignment: None,
+            followups: Vec::new(),
             tail: (
                 "test".into(),
                 ansa_linux::journal::ReadIdentity::capture(&file).unwrap(),

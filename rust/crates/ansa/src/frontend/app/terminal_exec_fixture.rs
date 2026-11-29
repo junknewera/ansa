@@ -197,9 +197,12 @@ pub(super) fn items(input: &[Value], index: usize) -> Result<Vec<Value>> {
         | "TEST_EXEC_DIFF_WARM"
         | "TEST_EXEC_DIFF_REOPEN"
         | "TEST_EXEC_DIFF_MANUAL" => "git diff --stat",
+        "TEST_EXEC_COLOR_GIT" => "git status",
+        "TEST_EXEC_COLOR_PIPE" => r#"rg -n "строка" src | head"#,
         "TEST_EXEC_SET" => "trap - URG; declare -x ANSA_EXEC_FIXTURE=remembered",
         "TEST_EXEC_STATE" => r#"printf '%s:%s\n' "${PWD##*/}" "$ANSA_EXEC_FIXTURE""#,
         "TEST_EXEC_LONG" => r#"printf 'START\n'; sleep 0.8; printf 'END\n'"#,
+        "TEST_PROGRESS_BUILD" => "bash build-fixture.sh",
         "TEST_EXEC_CANCEL" => r#"printf 'once\n' >> cancel-prefix; sleep 30; touch cancel-late"#,
         "TEST_EXEC_HISTORY" => {
             r#"for ((i=1; i<=60; i++)); do printf 'SHELL_HISTORY_%02d\n' "$i"; done"#

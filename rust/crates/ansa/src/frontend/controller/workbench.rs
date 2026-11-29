@@ -22,6 +22,7 @@ use crate::{
         catalog::SessionSummary,
         search::{Hit, Matches},
     },
+    terminal_host::native::{Anchor, ViewQuery},
 };
 use std::{
     collections::BTreeMap,
@@ -72,7 +73,16 @@ fn continue_action(view: &Snapshot) -> Option<String> {
         .or_else(|| resumable_request(view).map(|request| format!("resume:{}", request.0)))
 }
 
+struct AgentMessage {
+    id: CommandId,
+    agent: String,
+    text: String,
+    stage: String,
+    pending: bool,
+    request: Option<RequestId>,
+}
 struct Slot {
+    agent_messages: std::collections::VecDeque<AgentMessage>,
     skill_commands: Arc<[commands::SkillCommand]>,
     id: String,
     kind: Kind,
@@ -162,6 +172,7 @@ impl Slot {
             tool_expanded: Default::default(),
             tool_anchor_limit: None,
             candidate_reviews: std::collections::VecDeque::new(),
+            agent_messages: Default::default(),
         }
     }
     #[cfg(test)]
@@ -627,6 +638,26 @@ impl Slot {
                     });
                 }
             }
+            if let Some(observation) = view.tools.iter().find_map(|activity| match activity {
+                Activity::Started(tool) if tool.name == crate::terminal_host::tools::EXEC => self
+                    .handle
+                    .terminal_monitor
+                    .as_ref()?
+                    .get(&tool.operation.0),
+                _ => None,
+            }) && view.worker_busy
+                && !draft
+            {
+                entries.push(Entry {
+                    role: "activity".into(),
+                    text: observation.activity(),
+                    action: None,
+                    status: None,
+                    edit: None,
+                    output: None,
+                    agent: None,
+                });
+            }
             let running_tool_shown = show_tools
                 && current
                 && view
@@ -792,6 +823,13 @@ enum ClarificationDraft {
 }
 
 enum Job {
+    AgentMessage {
+        owner: String,
+        agent: String,
+        id: CommandId,
+        queued: bool,
+        result: Result<()>,
+    },
     McpInfo {
         owner: String,
         token: u64,
@@ -1126,8 +1164,8 @@ enum Panel {
         next: Option<Instant>,
         scroll: usize,
         history: usize,
-        live_top: usize,
-        requested_height: usize,
+        anchor: (Anchor, usize),
+        requested_size: (usize, usize),
         page_height: usize,
     },
     Image {
@@ -1884,8 +1922,8 @@ impl Workbench {
             next: Some(Instant::now()),
             scroll: 0,
             history: 0,
-            live_top: 0,
-            requested_height: 0,
+            anchor: (Anchor::default(), 0),
+            requested_size: (0, 0),
             page_height: 0,
         });
         self.focus = Focus::Inspector;
@@ -1897,26 +1935,30 @@ impl Workbench {
         if self.input_closed || self.terminating || self.jobs.len() >= 6 {
             return;
         }
-        let height = self
+        let size = self
             .displayed
             .as_ref()
-            .map(|frame| frame.inspector_content_rows)
-            .filter(|height| *height != 0)
-            .unwrap_or(12);
+            .and_then(|frame| {
+                frame
+                    .inspector_bounds()
+                    .map(|(_, _, width, _)| (width, frame.inspector_content_rows))
+            })
+            .filter(|&(width, height)| width != 0 && height != 0)
+            .unwrap_or((80, 12));
         let Some(Panel::NativeTerminal {
             token,
             name,
             pending,
             next,
             scroll,
-            live_top,
-            requested_height,
+            anchor,
+            requested_size,
             ..
         }) = &mut self.panel
         else {
             return;
         };
-        if *pending || *requested_height == height && next.is_none_or(|next| now < next) {
+        if *pending || *requested_size == size && next.is_none_or(|next| now < next) {
             return;
         }
         let Some(owner) = self.factory.terminal_owner(&self.slots[self.current].id) else {
@@ -1927,8 +1969,13 @@ impl Workbench {
         *next = (requested_scroll == 0).then(|| now + Duration::from_millis(300));
         let token = *token;
         let name = name.clone();
-        let top = (requested_scroll != 0).then(|| live_top.saturating_sub(requested_scroll));
-        *requested_height = height;
+        let query = ViewQuery {
+            width: size.0,
+            height: size.1,
+            top: (requested_scroll != 0)
+                .then(|| (anchor.0, anchor.1 as isize - requested_scroll as isize)),
+        };
+        *requested_size = size;
         self.jobs.spawn_blocking(move || {
             use crate::terminal_host::Lifecycle;
             let result = (|| {
@@ -1945,7 +1992,7 @@ impl Workbench {
                     .ok_or("terminal_not_open")?;
                 let (id, epoch) = (id.clone(), terminal.epoch);
                 let title = terminal.launch.label.clone();
-                let page = host.human_viewport(&id, epoch, top, height)?;
+                let page = host.human_viewport(&id, epoch, query)?;
                 Ok((title, page))
             })();
             Job::TerminalScreen {
@@ -3162,12 +3209,11 @@ impl Workbench {
     fn text(&mut self, text: &str, io: &Io) -> (bool, bool) {
         let slot = &self.slots[self.current];
         if let Some(prompt) = commands::invoke_skills(&slot.skill_commands, text) {
-            if !matches!(slot.state.mode, AgentMode::Basic | AgentMode::Plan)
-                || self.orchestration_mode.is_some()
+            if self.orchestration_mode.is_some()
                 || self.refinement.is_some()
                 || self.orchestration_stop.is_some()
             {
-                self.report(io, "Invoke skills in Work or Plan");
+                self.report(io, "Send skills as a chat task outside the plan proposal");
                 return (false, false);
             }
             self.route_text(&prompt, io)
@@ -3239,6 +3285,67 @@ impl Workbench {
                     "Send or clear attachments before switching to Orchestrate",
                 );
                 (false, false)
+            }
+            "/steer" => {
+                let Some((agent, message)) = argument.split_once(char::is_whitespace) else {
+                    self.report(io, "Use /steer ID message");
+                    return (false, false);
+                };
+                if !self.can_job(io) {
+                    return (false, false);
+                }
+                let slot = &mut self.slots[self.current];
+                let Some(id) = crate::auth::pkce::random_token(16)
+                    .ok()
+                    .map(|token| CommandId(format!("steer-{token}")))
+                else {
+                    self.report(io, "Could not allocate a message ID");
+                    return (false, false);
+                };
+                if !self
+                    .live_delegates
+                    .borrow()
+                    .agents
+                    .get(agent)
+                    .is_some_and(|helper| helper.parent == slot.id)
+                {
+                    self.report(io, "This helper is not running in this conversation");
+                    return (false, false);
+                }
+                let agent = agent.to_owned();
+                let message = message.trim().to_owned();
+                // The child journal retains all messages. Keep only the recent notices in this view.
+                if slot.agent_messages.len() >= RECENT_TOOL_ACTIVITY {
+                    slot.agent_messages.pop_front();
+                }
+                slot.agent_messages.push_back(AgentMessage {
+                    id: id.clone(),
+                    agent: agent.clone(),
+                    text: message.clone(),
+                    stage: "Sending to".into(),
+                    pending: true,
+                    request: slot
+                        .state
+                        .snapshot
+                        .as_ref()
+                        .and_then(|view| view.request.clone()),
+                });
+                slot.show_latest();
+                let owner = slot.id.clone();
+                let factory = self.factory.clone();
+                self.jobs.spawn(async move {
+                    let result = factory
+                        .steer_agent(&owner, &agent, id.clone(), &message)
+                        .await;
+                    Job::AgentMessage {
+                        owner,
+                        agent,
+                        id,
+                        queued: true,
+                        result,
+                    }
+                });
+                (true, false)
             }
             "/clarify" => {
                 self.clarify_orchestration(ClarificationDraft::Composer(text.into()), argument, io);
@@ -3403,7 +3510,9 @@ impl Workbench {
                     slot.state.mode_ready = true;
                     self.factory.set_editor_mode(mode);
                     if !argument.is_empty() {
-                        return self.lead_message(raw_argument.trim_start(), mode, io);
+                        let task = raw_argument.trim_start();
+                        let expanded = commands::invoke_skills(&slot.skill_commands, task);
+                        return self.lead_message(expanded.as_deref().unwrap_or(task), mode, io);
                     }
                     self.report(io, "Orchestrate");
                     return (true, false);
@@ -4041,6 +4150,45 @@ impl Workbench {
             self.modal_stop = None;
         }
         match job {
+            Job::AgentMessage {
+                owner,
+                agent,
+                id,
+                queued,
+                result,
+            } => {
+                if let Some(notice) = self
+                    .slots
+                    .iter_mut()
+                    .find(|slot| slot.id == owner)
+                    .and_then(|slot| {
+                        slot.agent_messages
+                            .iter_mut()
+                            .find(|notice| notice.id == id)
+                    })
+                {
+                    notice.pending = queued && result.is_ok();
+                    notice.stage = match result {
+                        Ok(()) if queued => "Sent to".into(),
+                        Ok(()) => "Delivered to".into(),
+                        Err(code) => format!("Undelivered ({code}) to"),
+                    };
+                }
+                if queued && result.is_ok() {
+                    let factory = self.factory.clone();
+                    let stop = self.stop.clone();
+                    self.jobs.spawn_blocking(move || {
+                        let result = factory.wait_agent_delivery(&owner, &agent, &id, &stop);
+                        Job::AgentMessage {
+                            owner,
+                            agent,
+                            id,
+                            queued: false,
+                            result,
+                        }
+                    });
+                }
+            }
             Job::McpInfo {
                 owner,
                 token,
@@ -4460,7 +4608,7 @@ impl Workbench {
                     next,
                     scroll,
                     history,
-                    live_top,
+                    anchor,
                     page_height,
                     ..
                 }) = &mut self.panel
@@ -4472,7 +4620,7 @@ impl Workbench {
                             Ok((mut title, page)) => {
                                 *scroll = page.scroll;
                                 *history = page.history;
-                                *live_top = page.live_top;
+                                *anchor = (page.anchor, page.scroll);
                                 *page_height = page.height;
                                 if let Some(exit) = page.exit {
                                     title.push_str(if exit.cleanup_known {
@@ -4483,7 +4631,7 @@ impl Workbench {
                                 }
                                 carbon::OutputView {
                                     title,
-                                    text: page.text,
+                                    text: carbon::shell_text(&page.text, &page.styles),
                                 }
                             }
                             Err(error) => {

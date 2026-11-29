@@ -9,6 +9,7 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 pub(crate) struct Envelope {
+    pub running_assignment: bool,
     pub command: RuntimeCommand,
     pub reply: oneshot::Sender<Result<PostStatus>>,
 }
@@ -32,6 +33,7 @@ pub(crate) struct Closing {
 }
 #[derive(Clone)]
 pub struct Handle {
+    pub(crate) terminal_monitor: Option<crate::terminal_host::progress::Monitor>,
     pub(crate) session: SessionId,
     pub(crate) incarnation: RuntimeIncarnation,
     submits: mpsc::Sender<Envelope>,
@@ -57,6 +59,7 @@ impl Handle {
         let (_, ready) = watch::channel(Some(Ok(())));
         (
             Self {
+                terminal_monitor: None,
                 session: "test-session".into(),
                 incarnation: "test-incarnation".into(),
                 submits,
@@ -99,6 +102,20 @@ impl Handle {
         }
     }
     pub async fn post(&self, command: RuntimeCommand) -> Result<PostStatus> {
+        self.post_control(command, false).await
+    }
+    /// A closed direct assignment must never be restarted by a late clarification.
+    pub(crate) async fn steer_assignment(&self, command: RuntimeCommand) -> Result<PostStatus> {
+        if !matches!(command.payload, CommandPayload::Steer(_)) {
+            return Err("steer_contract");
+        }
+        self.post_control(command, true).await
+    }
+    async fn post_control(
+        &self,
+        command: RuntimeCommand,
+        running_assignment: bool,
+    ) -> Result<PostStatus> {
         validate_command(&command)?;
         if command.incarnation != self.incarnation {
             return Ok(PostStatus::StaleIncarnation);
@@ -128,7 +145,11 @@ impl Handle {
             | CommandPayload::SetAutocompact(_) => &self.submits,
         };
         let (reply, receiver) = oneshot::channel();
-        match sender.try_send(Envelope { command, reply }) {
+        match sender.try_send(Envelope {
+            command,
+            reply,
+            running_assignment,
+        }) {
             Ok(()) => receiver.await.unwrap_or(Ok(PostStatus::Closed)),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(PostStatus::QueueFull),
             Err(mpsc::error::TrySendError::Closed(_)) => Ok(PostStatus::Closed),
@@ -219,6 +240,7 @@ impl Runtime {
         let (ready_sender, ready) = watch::channel(None);
         let (finish_sender, finished) = watch::channel(false);
         let handle = Handle {
+            terminal_monitor: tools.terminal_monitor().cloned(),
             session: session.clone(),
             incarnation: incarnation.clone(),
             submits,
@@ -355,6 +377,7 @@ mod tests {
         let (child, _) = mpsc::channel(1);
         let (_, ready) = watch::channel(Some(Ok(())));
         let handle = Handle {
+            terminal_monitor: None,
             session: "session".into(),
             incarnation: "incarnation".into(),
             submits,

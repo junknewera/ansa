@@ -310,7 +310,14 @@ pub fn authorized(
     auth: Arc<AuthManager>,
     model: String,
 ) -> Result<(String, Generate, RuntimeOptions)> {
-    authorized_in_workspace(auth, model, &Cancel::default(), Default::default(), true)
+    authorized_in_workspace(
+        auth,
+        model,
+        &Cancel::default(),
+        Default::default(),
+        true,
+        false,
+    )
 }
 
 pub(super) fn authorized_in_workspace(
@@ -319,6 +326,7 @@ pub(super) fn authorized_in_workspace(
     stop: &Cancel,
     lane: super::sessions::SiwcLane,
     foreground: bool,
+    public_summaries: bool,
 ) -> Result<(String, Generate, RuntimeOptions)> {
     let status = {
         let _permit = lane.enter(foreground, stop)?;
@@ -352,13 +360,14 @@ pub(super) fn authorized_in_workspace(
             crate::context::require_response_room(tokens, window)?;
         }
         generate_auth
-            .generate(
+            .generate_with_progress(
                 request.clone(),
                 cancel,
                 &session,
                 Some(Box::new(move |text| {
                     let _ = preview(text);
                 })),
+                public_summaries,
             )
             .map(|response| {
                 response
@@ -493,6 +502,7 @@ fn text_with_providers(
                 &Cancel::default(),
                 siwc_lane.clone(),
                 true,
+                interactive,
             )
         };
         let (account, generate, options) = match authorize() {
@@ -566,6 +576,9 @@ fn text_with_providers(
         (!parsed.resume && parsed.session.is_empty() && factory.new_main_uses_terminal())
             .then(|| factory.open_terminal_owner(&selected, false))
             .transpose()?;
+    if interactive && !parsed.resume && parsed.session.is_empty() {
+        super::progress::add_chat_instructions(&mut epoch);
+    }
     if terminal.is_some() {
         terminals::add_agent_instructions(&mut epoch);
     }
@@ -804,7 +817,10 @@ pub fn siwc_carbon_fixture(root: &Path, session: Option<&str>) -> Result<i32> {
     ansa_linux::fs::private_directory(&cwd).map_err(|_| "fixture_workspace")?;
     let plus = root.join("orchestration-plus").is_file();
     let direct_edit = root.join("direct-edit-check").is_file();
+    let progress_stream = root.join("public-progress");
     let terminal_exec = root.join("terminal-exec").is_file();
+    let benchmark_provider = root.join("file-benchmark");
+    let file_benchmark = benchmark_provider.is_dir();
     let inputs = if root.join("fixture-image-model").is_file() {
         vec!["text", "image"]
     } else {
@@ -883,9 +899,27 @@ pub fn siwc_carbon_fixture(root: &Path, session: Option<&str>) -> Result<i32> {
                     {
                         return Err("fixture_format");
                     }
-                    if plus || direct_edit || terminal_exec {
+                    if progress_stream.is_dir() {
                         let index = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let items = if terminal_exec {
+                        let reply = progress_stream.join(index.to_string());
+                        for stage in ["start", "summary", "end"] {
+                            stop.check()?;
+                            let bytes = std::fs::read(reply.join(stage))
+                                .map_err(|_| "fixture_progress_read")?;
+                            feed(&bytes)?;
+                            let hold = reply.join(format!("hold-{stage}"));
+                            while hold.exists() {
+                                stop.check()?;
+                                stop.wait(Duration::from_millis(15));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    if plus || direct_edit || terminal_exec || file_benchmark {
+                        let index = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let items = if file_benchmark {
+                            file_benchmark_items(&benchmark_provider, index, &request, stop)?
+                        } else if terminal_exec {
                             terminal_exec_fixture::items(input, index)?
                         } else if direct_edit {
                             direct_edit_fixture::items(&request, input, index)?
@@ -1069,6 +1103,37 @@ pub fn siwc_carbon_fixture(root: &Path, session: Option<&str>) -> Result<i32> {
             )?))
         },
     )
+}
+
+#[cfg(feature = "frontend-test-adapter")]
+fn file_benchmark_items(
+    directory: &Path,
+    index: usize,
+    request: &serde_json::Value,
+    stop: &Cancel,
+) -> Result<Vec<serde_json::Value>> {
+    // Publish a complete SIWC request to the scripted offline provider.
+    let pending = directory.join(format!("request-{index}.tmp"));
+    std::fs::write(&pending, request.to_string()).map_err(|_| "fixture_benchmark_request")?;
+    std::fs::rename(pending, directory.join(format!("request-{index}.json")))
+        .map_err(|_| "fixture_benchmark_request")?;
+    let reply = directory.join(format!("reply-{index}.json"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        stop.check()?;
+        match std::fs::read(&reply) {
+            Ok(data) => {
+                return serde_json::from_slice(&data).map_err(|_| "fixture_benchmark_response");
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return Err("fixture_benchmark_response"),
+        }
+    }
 }
 
 #[cfg(feature = "frontend-test-adapter")]

@@ -59,8 +59,15 @@ impl Default for Limits {
         }
     }
 }
+/// Runtime-owned boundary for direct helpers that outlive their launch call.
+#[derive(Clone)]
+pub struct DelegateScope {
+    pub(crate) active: tokio::sync::watch::Receiver<usize>,
+    pub(crate) cancel: Arc<dyn Fn() + Send + Sync>,
+}
 #[derive(Clone)]
 pub struct Options {
+    pub delegate_scope: Option<DelegateScope>,
     pub delegate: Option<crate::tools::delegation::Delegate>,
     pub fork_seed: Option<crate::session::state::ForkSeed>,
     pub check_request: CheckRequest,
@@ -83,6 +90,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             delegate: None,
+            delegate_scope: None,
             fork_seed: None,
             check_request: Arc::new(|_, _, _| Ok(())),
             select_generation: Arc::new(|_, _| Err("generation_selection_unavailable")),

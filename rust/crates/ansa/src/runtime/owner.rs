@@ -37,7 +37,12 @@ fn child_tool_receipt(saved: &SavedResult, detail: Option<&ToolDetail>) -> Child
     let tool = detail.map_or("unknown", |detail| detail.name.as_str());
     let local_evidence = matches!(
         tool,
-        "read_file" | "list_directory" | "search_files" | "edit_file" | "git_snapshot"
+        "read_file"
+            | "list_directory"
+            | "search_files"
+            | "edit_file"
+            | "edit_file_batch"
+            | "git_snapshot"
     );
     let output_excerpt = if local_evidence {
         result.output().chars().take(200).collect()
@@ -951,7 +956,11 @@ impl Owner {
         self.turn_stop.cancel();
         self.tools.signal_cancel();
         self.finish_preview("discarded", false);
-        let dismiss_followups = (self.phase == "paused" && self.recovery.is_none())
+        let dismiss_followups = self
+            .state
+            .pending_followups()
+            .any(|m| m.state == "answered")
+            || (self.phase == "paused" && self.recovery.is_none())
             || self
                 .state
                 .turn
@@ -981,7 +990,18 @@ impl Owner {
     }
     fn admit(&mut self, envelope: Envelope) -> Result<()> {
         let command = envelope.command;
-        let status = self.admit_inner(&command);
+        let status = if envelope.running_assignment
+            && (!self.can_act()
+                || self.state.turn.as_ref().is_none_or(|turn| {
+                    matches!(turn.stage.as_str(), "completed" | "cancelled" | "final")
+                })
+                || self.storing.as_ref().is_some_and(|store| {
+                    matches!(store.kind, Kind::Done | Kind::Pause | Kind::Cancel)
+                })) {
+            Ok(PostStatus::StaleTarget)
+        } else {
+            self.admit_inner(&command)
+        };
         if matches!(status, Ok(PostStatus::Accepted))
             && matches!(
                 command.payload,
@@ -1507,7 +1527,7 @@ impl Owner {
                     internal,
                     receipt.draft.as_ref(),
                     image_content.as_ref(),
-                    DelegationRevision::V2,
+                    DelegationRevision::V3,
                 )?;
                 let archived_images = next.archive_history_images()?;
                 let inherited_incomplete_turn = next.input.len() != state.history.len() + 1;
@@ -1595,8 +1615,19 @@ impl Owner {
         self.snapshot(None);
         Ok(())
     }
+    fn active_delegates(&self) -> bool {
+        self.options.delegate_scope.as_ref().is_some_and(|scope| *scope.active.borrow() != 0)
+    }
     fn advance(&mut self, workers: &Workers) -> Result<()> {
         if !self.initialized || self.storing.is_some() {
+            return Ok(());
+        }
+        // A terminal parent transition closes its dispatch scope. The child owner records any
+        // in-flight effects and settles before the parent advertises completion or a new turn.
+        if self.active_delegates() && (self.cancelling.is_some() || self.pending_pause.is_some()
+            || self.shutting_down || self.storage_failed || self.state.turn.as_ref().is_some_and(|turn|
+                turn.stage == "final" && self.state.pending_followups().next().is_none() && self.new_followups.is_empty())) {
+            if let Some(scope) = &self.options.delegate_scope { (scope.cancel)(); }
             return Ok(());
         }
         if self.storage_failed {
@@ -1736,6 +1767,44 @@ impl Owner {
             self.auth = Some((identity, AuthTask::SelectGeneration, false));
             self.selecting = Some(command);
             return Ok(());
+        }
+        // A status observation is local. The terminal executor retains both its
+        // workspace and account lease while the journal writer publishes it.
+        if self.can_act()
+            && self
+                .tool
+                .as_ref()
+                .is_some_and(|(_, task)| *task == ToolTask::Execute)
+            && let Some(intent) = self
+                .state
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.intent.as_ref())
+            && intent.name == crate::terminal_host::tools::EXEC
+            && let Some(sample) = self
+                .tools
+                .terminal_monitor()
+                .and_then(|m| m.get(&intent.operation))
+            && let Some((message, status_only)) = self
+                .state
+                .followups
+                .iter()
+                .filter(|m| m.state == "queued")
+                .find_map(|m| {
+                    crate::terminal_host::progress::status_intent(&m.text).map(|only| (m, only))
+                })
+        {
+            let answer = sample.answer(&message.text, intent.arguments.text_field("command")?);
+            let fields = vec![
+                ("command", Json::string(&message.command.0)?),
+                ("observation", sample.to_json()?),
+                (
+                    "status_only",
+                    Json::parse(if status_only { "true" } else { "false" })?,
+                ),
+                ("text", Json::string(&answer)?),
+            ];
+            return self.record(workers, Kind::SideReply, "terminal_status", fields);
         }
         // The helper is already inside its executor, so the parent provider is
         // free. Its tool-free reply can use the same worker and cancel gate.
@@ -1916,10 +1985,15 @@ impl Owner {
                         // A nested runtime acquires its own account lease for each operation.
                         // Holding the parent's lease while waiting on it would deadlock SIWC.
                         let nested = current.receipt.mode.leads()
-                            && current
-                                .intent
-                                .as_ref()
-                                .is_some_and(|i| i.name == crate::tools::delegation::NAME);
+                            && current.intent.as_ref().is_some_and(|i| {
+                                matches!(
+                                    i.name.as_str(),
+                                    crate::tools::delegation::NAME
+                                        | crate::tools::delegation::START
+                                        | crate::tools::delegation::STATUS
+                                        | crate::tools::delegation::STEER
+                                )
+                            });
                         return self.authorize(
                             workers,
                             if nested {
@@ -2695,6 +2769,11 @@ impl Owner {
             .as_ref()
             .is_some_and(|(active, task)| active == &identity && *task == ToolTask::Execute)
         {
+            if value.name == crate::terminal_host::tools::EXEC
+                && let Some(monitor) = self.tools.terminal_monitor()
+            {
+                monitor.dispatched(&value.operation.0);
+            }
             Activity::Started(value.clone()).record(&mut self.activity, &mut self.completed_tools);
             self.emit(EventPayload::ToolStarted(value));
         }
@@ -2752,6 +2831,7 @@ impl Owner {
             }
             if self.initialized
                 && closing_mode > 0
+                && !self.active_delegates()
                 && !self.busy()
                 && self.pending_outcome.is_none()
                 && !(self.available() && !self.queued.is_empty() && !self.shutting_down)
@@ -2771,6 +2851,12 @@ impl Owner {
                 value=self.starts.recv()=>Action::Start(value),
                 value=self.mail.cancel.recv()=>Action::Command(value),
                 _=self.closing.wake.notified()=>Action::Wake,
+                _=async {
+                    match self.options.delegate_scope.as_mut() {
+                        Some(scope) => { let _ = scope.active.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                }=>Action::Wake,
                 value=&mut boot,if !self.initialized=>Action::Boot(value),
                 value=self.done.recv()=>Action::Complete(value),
                 value=self.mail.snapshot.recv()=>Action::Command(value),

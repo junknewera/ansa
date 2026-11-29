@@ -8,6 +8,9 @@ use crate::{
 use std::sync::Arc;
 
 pub(crate) const NAME: &str = "delegate_task";
+pub(crate) const START: &str = "start_agent";
+pub(crate) const STATUS: &str = "agent_status";
+pub(crate) const STEER: &str = "steer_agent";
 pub(crate) type Delegate = Arc<
     dyn Fn(&Request, Option<&RoleProfile>, &super::invocation::Invocation, &Cancel) -> Outcome
         + Send
@@ -18,6 +21,7 @@ pub(crate) type Delegate = Arc<
 pub(crate) enum Revision {
     V1,
     V2,
+    V3,
 }
 
 impl Revision {
@@ -25,6 +29,7 @@ impl Revision {
         match value {
             "ansa_delegate_v1" => Ok(Self::V1),
             "ansa_delegate_v2" => Ok(Self::V2),
+            "ansa_delegate_v3" => Ok(Self::V3),
             _ => Err("delegate_revision"),
         }
     }
@@ -47,9 +52,9 @@ fn descriptor(revision: Revision) -> Descriptor {
             description: "Give one independent task to a helper and receive its final status, summary and findings. Include the context the helper needs. Empty paths allow workspace research. For file changes specify the relative files or directories the helper may read and edit. The lead can run tests itself.".into(),
             schema: Json::parse(r#"{"type":"object","properties":{"task":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}},"required":["task","paths"],"additionalProperties":false}"#).expect("delegate tool schema"),
         },
-        Revision::V2 => Descriptor {
+        Revision::V2 | Revision::V3 => Descriptor {
             name: NAME.into(),
-            revision: "ansa_delegate_v2".into(),
+            revision: if matches!(revision, Revision::V3) { "ansa_delegate_v3" } else { "ansa_delegate_v2" }.into(),
             description: "Give one independent task to a helper and receive its final status, summary and findings. Include the context the helper needs. Use paths for relative files or directories the helper may read and edit. Use read_paths for additional relative files or directories the helper may only read. Pass [] for an unused list. With both lists empty, the helper can research the workspace without editing. The lead can run tests itself.".into(),
             schema: Json::parse(r#"{"type":"object","properties":{"task":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"read_paths":{"type":"array","items":{"type":"string"}}},"required":["task","paths","read_paths"],"additionalProperties":false}"#).expect("delegate tool schema"),
         },
@@ -89,7 +94,7 @@ pub(crate) fn assignment<'a>(
     }
     super::files::TaskScope::validate_paths(&writes)?;
     let mut reads = writes.clone();
-    if matches!(revision, Revision::V2) {
+    if !matches!(revision, Revision::V1) {
         let extra = paths("read_paths")?;
         super::files::TaskScope::validate_paths(&extra)?;
         reads.extend(extra);
@@ -108,12 +113,41 @@ pub(crate) fn advertise(
     revision: Revision,
 ) -> Result<Advertisement, &'static str> {
     let tool = descriptor(revision);
-    if base.descriptors.len() >= 64 || base.descriptors.iter().any(|d| d.name == NAME) {
+    let mut extra = Vec::new();
+    if matches!(revision, Revision::V3) {
+        extra.push(Descriptor {
+            name: START.into(), revision: "ansa_start_agent_v1".into(),
+            description: "Start an independent helper. Returns agent_id as soon as the assignment is saved. Use agent_status to read its public messages, tool results and final report. Paths and read_paths have the same scope as delegate_task.".into(),
+            schema: tool.schema.clone(),
+        });
+        extra.push(Descriptor {
+            name: STATUS.into(), revision: "ansa_agent_status_v1".into(),
+            description: "Read this helper's public updates and final report. Start at cursor 0 and continue with next_cursor. Set wait=true to wait for completion.".into(),
+            schema: Json::parse(r#"{"type":"object","properties":{"agent_id":{"type":"string"},"cursor":{"type":"integer"},"wait":{"type":"boolean"}},"required":["agent_id","cursor","wait"],"additionalProperties":false}"#).expect("agent status schema"),
+        });
+        extra.push(Descriptor {
+            name: STEER.into(), revision: "ansa_steer_agent_v1".into(),
+            description: "Queue a clarification for this running helper's existing assignment. The helper receives it at its next action boundary. The assignment's file access remains fixed.".into(),
+            schema: Json::parse(r#"{"type":"object","properties":{"agent_id":{"type":"string"},"text":{"type":"string"}},"required":["agent_id","text"],"additionalProperties":false}"#).expect("agent steer schema"),
+        });
+    }
+    extra.push(tool);
+    if base.descriptors.len() + extra.len() > 64
+        || base
+            .descriptors
+            .iter()
+            .any(|d| extra.iter().any(|e| e.name == d.name))
+    {
         return Err("delegate_catalog_conflict");
     }
     let mut result = base.clone();
-    result.revision = sha256(format!("{}/{}", base.revision, tool.revision).as_bytes());
-    result.descriptors.push(tool);
+    let revisions = extra
+        .iter()
+        .map(|d| d.revision.as_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    result.revision = sha256(format!("{}/{revisions}", base.revision).as_bytes());
+    result.descriptors.extend(extra);
     Ok(result)
 }
 

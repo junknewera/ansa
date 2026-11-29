@@ -832,6 +832,16 @@ impl AuthManager {
         expected_session: &str,
         preview: Option<TextPreview>,
     ) -> Result<AdmittedResponse> {
+        self.generate_with_progress(request, cancel, expected_session, preview, false)
+    }
+    pub(crate) fn generate_with_progress(
+        &self,
+        request: Request,
+        cancel: &Cancel,
+        expected_session: &str,
+        preview: Option<TextPreview>,
+        public_summaries: bool,
+    ) -> Result<AdmittedResponse> {
         let lease = self.access(cancel, false)?;
         if request.binding.account != lease.account {
             return Err("auth_account_mismatch");
@@ -851,7 +861,8 @@ impl AuthManager {
                 preview,
                 Some(Box::new(move || stopped.cancelled())),
                 crate::benchmark_trace::unknown_response_event,
-            );
+            )
+            .with_public_summaries(public_summaries);
             streaming(
                 &request.json()?,
                 &Secret::new(record.text_field("access_token")?.to_owned()),
@@ -898,7 +909,8 @@ impl AuthManager {
             preview,
             Some(Box::new(move || stopped.cancelled())),
             crate::benchmark_trace::unknown_response_event,
-        );
+        )
+        .with_public_summaries(public_summaries);
         stream.feed(reply.body.as_bytes())?;
         stream.finish()
     }

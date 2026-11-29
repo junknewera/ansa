@@ -1376,6 +1376,65 @@ impl State {
             }));
             return Ok(None);
         }
+        if kind == "terminal_status" {
+            let turn = self.turn.as_ref().ok_or("session_turn_identity")?;
+            let sample: crate::terminal_host::progress::Observation =
+                serde_json::from_str(&event.field("observation")?.dump())
+                    .map_err(|_| "session_terminal_status")?;
+            let intent = turn.intent.as_ref().ok_or("session_terminal_status")?;
+            let command = event.text_field("command")?;
+            let message = self
+                .followups
+                .iter_mut()
+                .find(|m| m.command.0 == command)
+                .ok_or("session_terminal_status")?;
+            let text = event.text_field("text")?;
+            need(
+                turn.receipt.turn.0 == event.text_field("turn")?
+                    && turn.stage == "tools"
+                    && !turn.paused
+                    && intent.name == crate::terminal_host::tools::EXEC
+                    && intent.operation == sample.operation.as_str()
+                    && message.target == turn.receipt.request
+                    && message.state == "queued"
+                    && text
+                        == sample.answer(&message.text, intent.arguments.text_field("command")?),
+                "session_terminal_status",
+            )?;
+            // This question is already answered. Keep dispatching the original
+            // admitted batch; a real steering instruction still uses its queue.
+            let status_only = event.field("status_only")?.boolean()?;
+            need(
+                Some(status_only) == crate::terminal_host::progress::status_intent(&message.text),
+                "session_terminal_status",
+            )?;
+            if status_only {
+                Arc::make_mut(message).state = "status_answered".into();
+            } else {
+                Arc::make_mut(message).state = "answered".into();
+                let turn = self.turn.as_mut().ok_or("session_turn_identity")?;
+                turn.side_replies.insert(
+                    command.into(),
+                    Arc::new(vec![Json::object(vec![
+                        ("role", Json::string("assistant")?),
+                        ("content", Json::string(text)?),
+                    ])?]),
+                );
+            }
+            let turn = self.turn.as_ref().ok_or("session_turn_identity")?;
+            for (role, text) in [("user", message.text.as_str()), ("assistant", text)] {
+                Arc::make_mut(&mut self.transcript).append(Entry {
+                    tool: None,
+                    turn: turn.receipt.turn.clone(),
+                    request: turn.receipt.request.clone(),
+                    role: role.into(),
+                    text: text.into(),
+                    state: "delivered".into(),
+                    mode: turn.receipt.mode,
+                });
+            }
+            return Ok(None);
+        }
         if kind == "side_reply" {
             let command = CommandId(event.text_field("command")?.to_owned());
             let response = load_response(event.field("response")?)?;

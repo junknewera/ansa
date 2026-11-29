@@ -469,6 +469,7 @@ fn verify_probe_for(value: &Value, model: &str) -> Result<()> {
 pub(crate) fn base_body(request: &Request, instructions: &str) -> Result<Value> {
     let mut messages = vec![json!({"role":"system","content":instructions})];
     let mut calls = Vec::new();
+    let mut commentary = false;
     for item in &request.input {
         let value: Value = serde_json::from_str(&item.dump()).map_err(|_| "openrouter_input")?;
         if value["type"] == "function_call" {
@@ -476,8 +477,14 @@ pub(crate) fn base_body(request: &Request, instructions: &str) -> Result<Value> 
             continue;
         }
         if !calls.is_empty() {
-            messages.push(json!({"role":"assistant","tool_calls":std::mem::take(&mut calls)}));
+            let calls = Value::Array(std::mem::take(&mut calls));
+            if commentary {
+                messages.last_mut().expect("preceding public message")["tool_calls"] = calls;
+            } else {
+                messages.push(json!({"role":"assistant","tool_calls":calls}));
+            }
         }
+        commentary = false;
         if value["type"] == "function_call_output" {
             messages.push(
                 json!({"role":"tool","tool_call_id":value["call_id"],"content":value["output"]}),
@@ -512,6 +519,7 @@ pub(crate) fn base_body(request: &Request, instructions: &str) -> Result<Value> 
             if parts.len() != 1 || parts[0]["type"] != "output_text" {
                 return Err("openrouter_input");
             }
+            commentary = value["phase"] == "commentary";
             messages.push(json!({"role":"assistant","content":parts[0]["text"]}));
         } else {
             return Err("openrouter_input");
@@ -575,15 +583,20 @@ pub(crate) fn decode(request: &Request, response: &Value) -> Result<AdmittedResp
         items.push(json!({"type":"message","id":format!("msg_{id}"),"role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]}));
     } else if choice["finish_reason"] == "tool_calls" {
         let message = &choice["message"];
-        // The tool phase of a structured child can include explanatory text.
-        // Only the validated tool calls advance the turn. The final phase
-        // still requires the provider-enforced child result schema.
-        if !message["content"].is_null()
-            && !message["content"].as_str().is_some_and(|text| {
-                text.trim().is_empty() || request.final_format() == Some(FinalFormat::ChildResult)
-            })
-        {
-            return Err("openrouter_mixed_output");
+        if !message["content"].is_null() {
+            let text = message["content"]
+                .as_str()
+                .ok_or("openrouter_mixed_output")?;
+            if !text.trim().is_empty() {
+                match request.final_format() {
+                    None => items.push(json!({"type":"message","phase":"commentary","id":format!("msg_{id}"),
+                        "role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]})),
+                    // A structured child still finishes with a schema-checked
+                    // report; free text accompanying its tool call is discarded.
+                    Some(FinalFormat::ChildResult) => {}
+                    _ => return Err("openrouter_mixed_output"),
+                }
+            }
         }
         let calls = message["tool_calls"]
             .as_array()
@@ -680,6 +693,38 @@ mod tests {
             batch.calls()
         );
     }
+    #[test]
+    fn commentary_and_tool_calls_roundtrip_as_one_assistant_message() {
+        let router = OpenRouter::new(
+            Secret::new("synthetic-fixture-key-0123456789".into()),
+            Arc::new(|_, _| unreachable!()),
+        )
+        .unwrap();
+        let request = request(&router);
+        let message = json!({"role":"assistant","content":"Starting the build.",
+            "tool_calls":[{"type":"function","id":"run","function":{"name":"get_test_value","arguments":"{}"}}]});
+        let response = json!({"id":"building","model":MODEL,"provider":PROVIDER,
+            "choices":[{"finish_reason":"tool_calls","message":message}]});
+        let admitted = decode(&request, &response).unwrap();
+        assert_eq!(admitted.items().len(), 2);
+        assert_eq!(
+            admitted.items()[0].value().text_field("phase"),
+            Ok("commentary")
+        );
+        let mut input: Vec<_> = admitted
+            .items()
+            .iter()
+            .map(|item| item.value().clone())
+            .collect();
+        input.push(
+            Json::parse(r#"{"type":"function_call_output","call_id":"run","output":"ok"}"#)
+                .unwrap(),
+        );
+        let wire = base_body(&request.with_input(input).unwrap(), "system").unwrap();
+        assert_eq!(wire["messages"][1], message);
+        assert_eq!(wire["messages"][2]["role"], "tool");
+    }
+
     #[test]
     fn route_without_catalog_window_keeps_admitted_estimate() {
         let calls = Arc::new(AtomicUsize::new(0));

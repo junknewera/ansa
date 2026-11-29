@@ -30,6 +30,9 @@ const PAGE_ENTRIES: usize = 4096;
 const CURSOR_BYTES: usize = 32 * 1024;
 const LEGACY_DESCRIPTION: &str = "Bounded literal search: mode=name or content, max_results 1..50. Nested instruction scopes are returned separately.";
 
+const V2_DESCRIPTION: &str = "Literal search by filename or file content. Returns up to max_results (1..50). Use next_cursor with the same path, query and mode until it is null, even after an empty page. Content matches include a byte offset for read_file. Nested AGENTS.md scopes are returned separately.";
+pub(super) const REVISION: &str = "ansa_search_v3";
+
 pub(super) fn descriptor(legacy: bool) -> Result<Descriptor> {
     let mut schema = super::files::schema(&[
         ("path", "string"),
@@ -50,21 +53,29 @@ pub(super) fn descriptor(legacy: bool) -> Result<Descriptor> {
     }
     Ok(Descriptor {
         name: "search_files".into(),
-        revision: if legacy { "ansa_local_v1" } else { "ansa_search_v2" }.into(),
+        revision: if legacy { "ansa_local_v1" } else { REVISION }.into(),
         description: if legacy {
             LEGACY_DESCRIPTION
         } else {
-            "Literal search by filename or file content. Returns up to max_results (1..50). Use next_cursor with the same path, query and mode until it is null, even after an empty page. Content matches include a byte offset for read_file. Nested AGENTS.md scopes are returned separately."
+            "Literal filename or content search. Content matches include a byte offset and the adjacent lines (up to 256 bytes on each side). Use visible exact preimages for edit_file or edit_file_batch. Read more with read_file. Use next_cursor with the same path, query and mode until null, including after an empty page. max_results: 1..50. Nested AGENTS.md scopes are listed separately."
         }.into(),
         schema,
     })
 }
 
-pub(super) fn legacy_descriptor(current: &Descriptor) -> Option<Descriptor> {
-    if current.name != "search_files" || current.revision != "ansa_search_v2" {
+pub(super) fn legacy_descriptor(current: &Descriptor, revision: &str) -> Option<Descriptor> {
+    if current.name != "search_files" || current.revision != REVISION {
         return None;
     }
-    descriptor(true).ok()
+    match revision {
+        "ansa_local_v1" => descriptor(true).ok(),
+        "ansa_search_v2" => Some(Descriptor {
+            revision: revision.into(),
+            description: V2_DESCRIPTION.into(),
+            ..current.clone()
+        }),
+        _ => None,
+    }
 }
 
 // Compare metadata of the open object so a cursor can explicitly report staleness.
@@ -189,6 +200,7 @@ fn encode(key: String, stack: &[Directory], file: Option<FilePosition>) -> Resul
 }
 
 struct Page {
+    context: bool,
     matches: Vec<Json>,
     scopes: Vec<Json>,
     encoded: usize,
@@ -305,6 +317,15 @@ impl Host {
     }
 
     pub fn search(&self, args: &Json, stop: &Cancel) -> Result<Outcome> {
+        self.search_version(args, stop, true)
+    }
+
+    pub(super) fn search_version(
+        &self,
+        args: &Json,
+        stop: &Cancel,
+        context: bool,
+    ) -> Result<Outcome> {
         let root = self.task_directory_path(args.text_field("path")?)?;
         let opened = Directory::open(root.clone(), vec![]).map_err(|_| "file_access_failed")?;
         if let Some(value) = self.instructions(&root, args)? {
@@ -331,6 +352,7 @@ impl Host {
             return Err("file_search_cursor");
         }
         let mut page = Page {
+            context,
             matches: vec![],
             scopes: vec![],
             encoded: 0,
@@ -486,6 +508,36 @@ impl Host {
     }
 }
 
+/// The same open file and post-read stamp cover block boundaries. Bound each
+/// flank to the existing 256-byte preview budget even for single-line files.
+fn match_context(file: &File, offset: usize, matched: usize, file_size: u64) -> Result<String> {
+    const FLANK: usize = 256;
+    let start = offset.saturating_sub(FLANK);
+    let before = offset - start;
+    let end = (offset as u64 + matched as u64 + FLANK as u64).min(file_size);
+    if end < (offset + matched) as u64 {
+        return Err("file_search_tree_changed");
+    }
+    let mut bytes = vec![0; (end - start as u64) as usize];
+    file.read_exact_at(&mut bytes, start as u64)
+        .map_err(|_| "file_search_tree_changed")?;
+    let left = bytes[..before]
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, b)| **b == b'\n')
+        .nth(1)
+        .map_or(0, |(i, _)| i + 1);
+    let after = before + matched;
+    let right = bytes[after..]
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .nth(1)
+        .map_or(bytes.len(), |(i, _)| after + i);
+    Ok(ansa_linux::fs::utf8_text(&bytes[left..right]))
+}
+
 fn scan_file(
     file: &File,
     path: &Path,
@@ -541,7 +593,7 @@ fn scan_file(
             {
                 let preview_start = if found + query.len() > 256 { found } else { 0 };
                 let preview_end = (preview_start + 256).min(line.len());
-                let entry = Json::object(vec![
+                let mut fields = vec![
                     ("path", s(&path_string(path))?),
                     ("line", n(pos.line)),
                     ("offset", n(start + from + found)),
@@ -551,8 +603,15 @@ fn scan_file(
                             &line[preview_start..preview_end],
                         ))?,
                     ),
-                ])?;
-                if !append(&mut page.matches, entry, &mut page.encoded) {
+                ];
+                if page.context {
+                    let offset = start + from + found;
+                    fields.push((
+                        "context",
+                        s(&match_context(file, offset, query.len(), pos.stamp.2)?)?,
+                    ));
+                }
+                if !append(&mut page.matches, Json::object(fields)?, &mut page.encoded) {
                     return Ok(false);
                 }
                 pos.matched_line = true;
@@ -820,21 +879,41 @@ mod tests {
             .iter()
             .find(|tool| tool.descriptor.name == "search_files")
             .unwrap();
-        let mut registry = Registry::new();
-        let saved = descriptor(true).unwrap();
-        assert_eq!(saved.revision, "ansa_local_v1");
-        assert!(!saved.schema.field("properties").unwrap().has("cursor"));
-        registry
-            .register_with_policy(
-                Definition {
-                    descriptor: saved.clone(),
-                    ..tool.clone()
-                },
-                fixture.tools.policy("search_files").unwrap().clone(),
-            )
-            .unwrap();
-        let old = registry.snapshot();
-        let accepted = fixture.tools.compatible(old.advertisement()).unwrap();
-        assert_eq!(accepted.advertisement(), old.advertisement());
+        for revision in ["ansa_local_v1", "ansa_search_v2"] {
+            let saved = legacy_descriptor(&tool.descriptor, revision).unwrap();
+            assert_eq!(
+                saved.schema.field("properties").unwrap().has("cursor"),
+                revision == "ansa_search_v2"
+            );
+            let mut registry = Registry::new();
+            registry
+                .register_with_policy(
+                    Definition {
+                        descriptor: saved,
+                        ..tool.clone()
+                    },
+                    fixture.tools.policy("search_files").unwrap().clone(),
+                )
+                .unwrap();
+            let old = registry.snapshot();
+            assert_eq!(
+                fixture
+                    .tools
+                    .compatible(old.advertisement())
+                    .unwrap()
+                    .advertisement(),
+                old.advertisement()
+            );
+            assert_eq!(
+                fixture
+                    .tools
+                    .verified_plan_tools(old.advertisement())
+                    .as_ref(),
+                Some(old.advertisement())
+            );
+            let mut forged = old.advertisement().clone();
+            forged.descriptors[0].description.push('!');
+            assert!(fixture.tools.verified_plan_tools(&forged).is_none());
+        }
     }
 }

@@ -137,7 +137,7 @@ fn label(name: &str) -> &str {
         "read_file" => "Read",
         "search_files" => "Search",
         "run_command" | crate::terminal_host::tools::EXEC => "Run",
-        "edit_file" => "Edit",
+        "edit_file" | "edit_file_batch" => "Edit",
         "workspace_describe" => "Workspace",
         "editor_get_context" => "Selection",
         "editor_open_file" => "Open in editor",

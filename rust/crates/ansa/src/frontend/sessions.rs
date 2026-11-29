@@ -29,7 +29,9 @@ mod delegate;
 pub(super) struct LiveDelegate {
     pub parent: String,
     pub operation: String,
+    pub background: bool,
     pub line: super::carbon::AgentLine,
+    control: Option<(crate::runtime::Handle, crate::runtime::RequestId)>,
 }
 #[derive(Default)]
 pub(super) struct LiveDelegates {
@@ -87,7 +89,7 @@ pub struct Factory {
     siwc_lane: SiwcLane,
     pub(super) live_delegates: tokio::sync::watch::Sender<LiveDelegates>,
     editor: Option<(PathBuf, Arc<crate::tools::editor_context::EditorHub>)>,
-    carbon_terminal: bool,
+    carbon_frontend: bool,
     terminal_owners: Arc<Mutex<BTreeMap<String, terminals::Owner>>>,
     openrouter: Option<Arc<OpenRouter>>,
     #[cfg(feature = "orchestration-pilot")]
@@ -122,7 +124,7 @@ impl Factory {
             siwc_lane: SiwcLane::default(),
             live_delegates: tokio::sync::watch::channel(LiveDelegates::default()).0,
             editor: None,
-            carbon_terminal: false,
+            carbon_frontend: false,
             terminal_owners: Arc::default(),
             openrouter: None,
             #[cfg(feature = "orchestration-pilot")]
@@ -130,9 +132,7 @@ impl Factory {
         }
     }
     pub(crate) fn with_carbon_frontend(mut self, interactive: bool) -> Self {
-        // Keep the terminal evidence store outside its workspace.
-        self.carbon_terminal =
-            interactive && !self.settings.directory.starts_with(&self.settings.cwd);
+        self.carbon_frontend = interactive;
         self
     }
     pub(super) fn with_stop(mut self, stop: Cancel) -> Self {
@@ -148,7 +148,8 @@ impl Factory {
     }
 
     pub(crate) fn new_main_uses_terminal(&self) -> bool {
-        self.carbon_terminal
+        // Keep the terminal evidence store outside its workspace.
+        self.carbon_frontend && !self.settings.directory.starts_with(&self.settings.cwd)
     }
 
     pub(crate) fn open_terminal_owner(
@@ -567,6 +568,7 @@ impl Factory {
                 stop,
                 self.siwc_lane.clone(),
                 false,
+                false,
             )?;
             if account != request.binding.account || account != self.account {
                 return Err("auth_account_mismatch");
@@ -972,6 +974,16 @@ impl Factory {
             scope,
             shared_writer,
         )?;
+        let tools = if source
+            .tools
+            .descriptors
+            .iter()
+            .any(|d| d.name == "edit_file_batch")
+        {
+            tools
+        } else {
+            tools.without_tool("edit_file_batch")
+        };
         let configuration = Request::new(
             source.binding.clone(),
             epoch,
@@ -1306,6 +1318,9 @@ impl Factory {
         {
             profile.attach(&mut epoch)?;
         }
+        if self.carbon_frontend && base.is_none() && kind != Kind::Console {
+            super::progress::add_chat_instructions(&mut epoch);
+        }
         if base.is_none() && terminal.is_some() {
             terminals::add_agent_instructions(&mut epoch);
         }
@@ -1378,6 +1393,7 @@ impl Factory {
                 &self.stop,
                 self.siwc_lane.clone(),
                 true,
+                self.carbon_frontend,
             )?;
             if account != self.account {
                 return Err("auth_account_mismatch");

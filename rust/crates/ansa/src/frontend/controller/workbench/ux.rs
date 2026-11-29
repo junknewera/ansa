@@ -111,8 +111,57 @@ impl Workbench {
         let delegate = delegates
             .agents
             .values()
-            .find(|agent| agent.parent == slot.id);
-        slot.conversation(!activity_open, delegate)
+            .find(|agent| agent.parent == slot.id && !agent.background);
+        let mut entries = slot.conversation(!activity_open, delegate)?;
+        if slot
+            .conversation_page
+            .as_ref()
+            .is_some_and(|page| page.end == page.total)
+        {
+            let append = |entries: &mut Vec<Entry>, text, action| {
+                entries.push(Entry {
+                    role: "activity".into(),
+                    text,
+                    action,
+                    status: None,
+                    edit: None,
+                    output: None,
+                    agent: None,
+                })
+            };
+            for (id, helper) in delegates
+                .agents
+                .iter()
+                .filter(|(_, helper)| helper.parent == slot.id)
+            {
+                let action = if helper.line.activity.is_empty() {
+                    &helper.line.title
+                } else {
+                    &helper.line.activity
+                };
+                append(
+                    &mut entries,
+                    format!("/steer {id} · {action}"),
+                    Some(format!("agent:{id}")),
+                );
+            }
+            for notice in slot.agent_messages.iter().filter(|notice| {
+                notice.pending
+                    || notice.request.as_ref()
+                        == slot
+                            .state
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.request.as_ref())
+            }) {
+                append(
+                    &mut entries,
+                    format!("{} {} · {}", notice.stage, notice.agent, notice.text),
+                    Some(format!("agent:{}", notice.agent)),
+                );
+            }
+        }
+        Some(entries)
     }
 
     pub(super) fn orchestration_notice(&self) -> Option<String> {

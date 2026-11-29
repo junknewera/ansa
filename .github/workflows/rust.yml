@@ -22,7 +22,7 @@ jobs:
       - name: Install analysis and shell test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-matplotlib python3-pil zsh
+          sudo apt-get install -y --no-install-recommends python3-matplotlib python3-pil python3-venv ripgrep zsh
       - name: Check offline benchmark controls and reporting
         run: python3 -B -m unittest discover -s benchmarks -p 'test_*.py'
       - name: Install the repository toolchain
@@ -44,6 +44,21 @@ jobs:
       - name: Build Carbon test adapter
         working-directory: rust
         run: cargo build --locked -p ansa --bin ansa --example frontend_adapter --features frontend-test-adapter
+      - name: Compare native file tools with terminal_exec
+        run: |
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/file-bench-env"
+          "$RUNNER_TEMP/file-bench-env/bin/pip" install --only-binary=:all: tiktoken==0.12.0
+          curl --retry 3 -fsSL https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken \
+            -o "$RUNNER_TEMP/o200k_base.tiktoken"
+          "$RUNNER_TEMP/file-bench-env/bin/python" -B benchmarks/file_tools.py \
+            --adapter rust/target/debug/examples/frontend_adapter --vocab "$RUNNER_TEMP/o200k_base.tiktoken" \
+            --output "$RUNNER_TEMP/file-tools.json"
+      - name: Save file tool measurements
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b488f43607fa02 # v4.6.2
+        with:
+          name: file-tool-comparison
+          path: ${{ runner.temp }}/file-tools.json
+          if-no-files-found: error
       - name: Check pinned skill completion, attachments, and event hooks
         run: |
           python3 -B tests/carbon_skills_pty.py --binary rust/target/debug/ansa
@@ -74,7 +89,10 @@ jobs:
             --binary rust/target/debug/examples/frontend_adapter \
             --case siwc-orchestration-direct \
             --case siwc-direct-edit-check \
+            --case siwc-terminal-progress \
             --case siwc-terminal-exec \
+            --case siwc-shell-colors \
+            --case siwc-public-progress \
             --case siwc-orchestrate-plus \
             --case siwc-orchestrate-plus-budget \
             --case siwc-orchestrate-plus-budget-configured \
@@ -87,6 +105,7 @@ jobs:
         run: |
           python3 -B tests/carbon_workspace_pty.py \
             --binary rust/target/debug/ansa \
+            --case async-agent-steering \
             --case orchestration-direct \
             --case mouse-history-send-child-escape \
             --case slash-completion-help \

@@ -374,6 +374,7 @@ pub fn register(registry: &mut Registry, owner: Owner, conversation: &Path) -> R
             Arc::new(move || stop.request()),
             Arc::new(move || quiescence.quiescent()),
             Arc::new(move || fresh_turn.begin_turn()),
+            host.backend.monitor.clone(),
         )?;
         host.bind_runtime()?;
     }
@@ -891,7 +892,7 @@ fn execute_command(
                     .to_string(),
                 ));
             }
-            Ok(shell::State::Running) if !stop.cancelled() => stop.wait(poll),
+            Ok(shell::State::Running { .. }) if !stop.cancelled() => stop.wait(poll),
             Ok(shell::State::Starting) if !stop.cancelled() => {
                 if Instant::now() >= start_deadline {
                     if let Ok(mut host) = owner.lock() {

@@ -3,6 +3,14 @@ use super::{carbon::Entry, protocol_v1::*};
 use crate::provider::replay::{Effects, Execution};
 use std::{collections::BTreeMap, time::Instant};
 
+pub(super) fn add_chat_instructions(epoch: &mut crate::provider::request::Epoch) {
+    epoch.instructions.push_str(concat!(
+        "\nDuring long tasks, give the user a brief update when you have a finding, ",
+        "start a slow operation, or are waiting on a dependency. ",
+        "Base updates on observed facts and use a public assistant message before the tool call."
+    ));
+}
+
 struct Clock {
     started: Instant,
     stopped: Option<Instant>,

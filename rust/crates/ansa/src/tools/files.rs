@@ -540,7 +540,7 @@ pub(crate) fn local_task_tools_with_git(
     }
     let mut names = vec!["list_directory", "read_file", "search_files"];
     if !scope.writes.is_empty() {
-        names.push("edit_file");
+        names.extend(["edit_file", "edit_file_batch"]);
     }
     if scope.writes.is_empty() && scope.reads.is_empty() && advertised_git {
         names.push("git_snapshot");
@@ -615,6 +615,7 @@ fn register_local_tools(
     ] {
         let first = host.clone();
         let second = host.clone();
+        let legacy_search = host.clone();
         let invoke = Arc::new(move |args: &Json, stop: &Cancel| {
             action(&second, args, stop).unwrap_or_else(error)
         });
@@ -641,6 +642,11 @@ fn register_local_tools(
                 argument_hint: Some(Arc::new(move |args| local_argument_hint(name, args))),
                 read_only: true,
                 invoke: Some(Arc::new(move |invocation, stop| {
+                    if name == "search_files" && invocation.revision != super::search::REVISION {
+                        return legacy_search
+                            .search_version(&invocation.arguments, stop, false)
+                            .unwrap_or_else(error);
+                    }
                     invoke(&invocation.arguments, stop)
                 })),
                 ..Policy::default()

@@ -972,6 +972,45 @@ fn streaming_preview_emits_ordered_utf8_and_cancels_before_next_event() {
 }
 
 #[test]
+fn conversation_preview_streams_only_the_public_summary_before_item_completion() {
+    let events = fixture_events("reasoning-text.sse");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = seen.clone();
+    let mut stream = provider::responses::ResponseStream::for_siwc(
+        request(),
+        Limits::default(),
+        Some(Box::new(move |text| {
+            output.lock().unwrap().push(text.to_owned())
+        })),
+        None,
+        |_| panic!("unexpected event"),
+    )
+    .with_public_summaries(true);
+    let bytes = wire(&events);
+    let private_end = wire(&events[..5]).len();
+    let public_end = wire(&events[..6]).len();
+    stream.feed(&bytes[..private_end]).unwrap();
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "private delta became public"
+    );
+    stream.feed(&bytes[private_end..public_end]).unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["Reasoning summary · public summary"]
+    );
+    stream.feed(&bytes[public_end..]).unwrap();
+    let _ = stream.finish().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "Reasoning summary · public summary",
+            "Reasoning summary · public summary\n\nFinal answer",
+        ]
+    );
+}
+
+#[test]
 fn reasoning_text_events_leave_final_items_calls_and_preview_intact() {
     use provider::responses::ResponseStream;
     let decode = |events: &[Json], preview: bool| {
