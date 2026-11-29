@@ -29,14 +29,19 @@ impl Progress {
             .get(operation)
             .and_then(|clock| {
                 clock.started.map(|started| {
-                    format!(
-                        " · {} ms",
-                        clock
-                            .stopped
-                            .unwrap_or(now)
-                            .saturating_duration_since(started)
-                            .as_millis()
-                    )
+                    let elapsed = clock
+                        .stopped
+                        .unwrap_or(now)
+                        .saturating_duration_since(started);
+                    let seconds = elapsed.as_secs();
+                    // Writer acknowledgements can trigger another render before the timer tick.
+                    if clock.stopped.is_some() && seconds == 0 {
+                        format!(" · {} ms", elapsed.as_millis())
+                    } else if seconds < 60 {
+                        format!(" · {seconds} s")
+                    } else {
+                        format!(" · {}:{:02}", seconds / 60, seconds % 60)
+                    }
                 })
             })
             .unwrap_or_default()
@@ -520,6 +525,14 @@ mod tests {
         assert_eq!(
             progress.live_label(&v, false, None, start + Duration::from_secs(3)),
             "Running read_file · 3 s · /terminals"
+        );
+        assert_eq!(
+            progress.tool_elapsed("op", start + Duration::from_millis(3200)),
+            progress.tool_elapsed("op", start + Duration::from_millis(3700))
+        );
+        assert_eq!(
+            progress.tool_elapsed("op", start + Duration::from_secs(125)),
+            " · 2:05"
         );
         assert!(
             progress.entries(&v, false, start)[0]

@@ -3,8 +3,8 @@
 use super::{
     Backend, Host, Journal,
     protocol::{
-        Action, ApprovedScreen, Binding, Effect, Id, Intent, Launch, MAX_INPUT, Size, Writer,
-        sha256,
+        Action, ApprovedScreen, Binding, Effect, Id, Intent, Launch, MAX_INPUT, MAX_ROWS, Size,
+        Writer, sha256,
     },
     shell::{self, Shell},
     wire,
@@ -314,8 +314,8 @@ pub(crate) struct Stop {
 
 impl Stop {
     pub(crate) fn request(&self) {
-        self.stopped.store(true, Ordering::Release);
         let sockets = self.sockets.lock().expect("socket table");
+        self.stopped.store(true, Ordering::Release);
         for socket in sockets.values() {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -327,8 +327,12 @@ impl Stop {
     }
 
     pub(crate) fn begin_turn(&self) {
+        self.rearm(|| true);
+    }
+
+    pub(super) fn rearm(&self, admitted: impl FnOnce() -> bool) {
         let sockets = self.sockets.lock().expect("socket table");
-        if sockets.is_empty() && !self.quarantined.load(Ordering::Acquire) {
+        if sockets.is_empty() && !self.quarantined.load(Ordering::Acquire) && admitted() {
             self.stopped.store(false, Ordering::Release);
         }
     }
@@ -961,36 +965,47 @@ impl WorkerTerminal {
     fn viewport(&mut self, top: Option<usize>, height: usize) -> Viewport {
         let (screen, counters) = self.parser.screen_and_callbacks_mut();
         let (rows, columns) = screen.size();
-        let height = height.clamp(1, usize::from(rows.get()));
+        let rows = usize::from(rows.get());
+        let height = height.clamp(1, usize::from(MAX_ROWS));
         let columns = columns.get();
-        let live_start = if screen.alternate_screen() {
+        let retained = screen.scrollback_len();
+        let history = if screen.alternate_screen() {
             0
         } else {
-            screen
+            let live_rows = screen
                 .rows(0, columns)
                 .enumerate()
                 .filter(|(_, line)| !line.is_empty())
                 .last()
-                .map_or(0, |(row, _)| (row + 1).saturating_sub(height))
+                .map_or(0, |(row, _)| row + 1);
+            (retained + live_rows).saturating_sub(height)
         };
-        let history = live_start + screen.scrollback_len();
         let live_top = counters.discarded.saturating_add(history);
         let scroll = top.map_or(0, |top| live_top.saturating_sub(top).min(history));
-        screen.set_scrollback(scroll.saturating_sub(live_start));
-        let text = screen
-            .rows(0, columns)
-            .skip(live_start.saturating_sub(scroll))
-            .take(height)
-            .map(|line| line.replace(char::is_control, "\u{fffd}"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut row = history - scroll;
+        let end = (row + height).min(retained + rows);
+        let mut page = Vec::with_capacity(end - row);
+        // vt100 exposes at most one PTY-sized slice even when the inspector is taller.
+        while row < end {
+            screen.set_scrollback(retained.saturating_sub(row));
+            let skip = row.saturating_sub(retained);
+            let count = (end - row).min(rows - skip);
+            page.extend(
+                screen
+                    .rows(0, columns)
+                    .skip(skip)
+                    .take(count)
+                    .map(|line| line.replace(char::is_control, "\u{fffd}")),
+            );
+            row += count;
+        }
         screen.set_scrollback(0);
         Viewport {
             scroll,
             history,
             live_top,
-            height,
-            text,
+            height: page.len(),
+            text: page.join("\n"),
             exit: self.exit.clone(),
         }
     }
@@ -1290,9 +1305,10 @@ mod tests {
             terminal.parser.process(format!("{line:04}\r\n").as_bytes());
         }
         let after = terminal.viewport(Some(top), 80);
-        assert_eq!(after.height, 24);
+        assert_eq!(after.height, 80);
         assert_eq!(after.live_top - after.scroll, top);
         assert_eq!(after.text.lines().next(), before.text.lines().next());
+        assert_eq!(after.text.lines().last(), Some("1083"));
         assert_eq!(terminal.capture().text.lines().last(), Some("1113"));
         let oldest = terminal.viewport(Some(0), 10);
         assert!(oldest.live_top > oldest.history);

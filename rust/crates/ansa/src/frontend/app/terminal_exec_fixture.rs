@@ -21,6 +21,7 @@ pub(super) fn items(input: &[Value], index: usize) -> Result<Vec<Value>> {
     };
     if prompt == crate::provider::replay::RECOVERY_NOTICE
         || prompt == "Проверь сохранившийся результат"
+        || prompt == "TEST_EXEC_CANCEL_RESUME"
     {
         let notice = input[..=start]
             .iter()
@@ -61,6 +62,14 @@ pub(super) fn items(input: &[Value], index: usize) -> Result<Vec<Value>> {
                 && unknown["error"] == "terminal_exec_interrupted"
                 && known["exit_code"] == 0)
         {
+            if matches!(outputs.as_slice(), [unknown]
+                if unknown["error"] == "terminal_exec_interrupted")
+            {
+                return Ok(call(
+                    crate::terminal_host::tools::EXEC,
+                    json!({"command": "printf 'inspection continued\n'"}),
+                ));
+            }
             return Err("fixture_exec_recovery");
         }
         return Ok(call(
@@ -191,6 +200,7 @@ pub(super) fn items(input: &[Value], index: usize) -> Result<Vec<Value>> {
         "TEST_EXEC_SET" => "trap - URG; declare -x ANSA_EXEC_FIXTURE=remembered",
         "TEST_EXEC_STATE" => r#"printf '%s:%s\n' "${PWD##*/}" "$ANSA_EXEC_FIXTURE""#,
         "TEST_EXEC_LONG" => r#"printf 'START\n'; sleep 0.8; printf 'END\n'"#,
+        "TEST_EXEC_CANCEL" => r#"printf 'once\n' >> cancel-prefix; sleep 30; touch cancel-late"#,
         "TEST_EXEC_HISTORY" => {
             r#"for ((i=1; i<=60; i++)); do printf 'SHELL_HISTORY_%02d\n' "$i"; done"#
         }

@@ -1119,6 +1119,26 @@ impl Owner {
                 {
                     return Ok(PostStatus::QueueFull);
                 }
+                if self.resuming.is_none()
+                    && self.cancelling.is_none()
+                    && matches!(self.phase.as_str(), "paused" | "cancelled")
+                    && let Some(operation) = &self.recovery
+                    && self.state.turn.as_ref().is_some_and(|turn| {
+                        turn.resumes.len() < 4096
+                            && turn.recoverable_unknown() == Some(operation.0.as_str())
+                    })
+                {
+                    // advance persists reserved follow-ups before acting on a resume.
+                    // Cancel clears this resume even if the follow-up is being saved.
+                    let digest =
+                        crate::protocol::legacy_json_v1::sha256(command.command.0.as_bytes());
+                    self.resuming = Some(Resume {
+                        command: CommandId(format!("auto-followup-{}", &digest[..32])),
+                        unknown: Some(operation.clone()),
+                        from_cancelled: self.phase == "cancelled",
+                        automatic: true,
+                    });
+                }
                 self.new_followups.push_back(command.clone());
             }
             CommandPayload::SetGeneration(selection) => {

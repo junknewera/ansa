@@ -756,11 +756,12 @@ fn execute_command(
             .find(|(_, terminal)| terminal.lifecycle != Lifecycle::Closed)
             .map(|(id, terminal)| (id.clone(), terminal.epoch));
         if let Some((terminal, epoch)) = &current {
-            match host.shell_status(terminal, *epoch, None)? {
-                shell::State::Ready => {}
-                shell::State::Exited {
+            match host.shell_status(terminal, *epoch, None) {
+                Ok(shell::State::Ready) => {}
+                Ok(shell::State::Exited {
                     cleanup_known: true,
-                } => {
+                })
+                | Err("terminal_worker_lost") => {
                     let cleanup = Id::try_from(format!(
                         "exec_close:{}",
                         super::protocol::sha256(operation.as_str().as_bytes())
@@ -780,8 +781,9 @@ fn execute_command(
                     }
                     current = None;
                 }
-                shell::State::Busy => return Err("terminal_exec_shell_busy"),
-                _ => return Err("terminal_exec_shell_unavailable"),
+                Ok(shell::State::Busy) => return Err("terminal_exec_shell_busy"),
+                Ok(_) => return Err("terminal_exec_shell_unavailable"),
+                Err(code) => return Err(code),
             }
         }
         if let Some((terminal, epoch)) = current {
@@ -790,6 +792,9 @@ fn execute_command(
             if stop.cancelled() {
                 return Ok(Outcome::not_started());
             }
+            // Only rearm after all worker sockets are retired. A concurrent
+            // cancellation must keep a new worker from registering.
+            host.stop_handle().rearm(|| !stop.cancelled());
             let create_operation = Id::try_from(format!(
                 "exec_shell:{}",
                 super::protocol::sha256(operation.as_str().as_bytes())
