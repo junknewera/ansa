@@ -154,6 +154,10 @@ impl Registry {
         });
         Ok(())
     }
+    pub(super) fn has_tool_slot(&self) -> bool {
+        self.definitions.len() < Advertisement::MAX_BASE_TOOLS
+    }
+
     pub fn register(&mut self, d: Definition) -> Result<(), &'static str> {
         self.register_with_policy(d, Policy::default())
     }
@@ -162,7 +166,7 @@ impl Registry {
         d: Definition,
         policy: Policy,
     ) -> Result<(), &'static str> {
-        if self.definitions.len() >= 64
+        if !self.has_tool_slot()
             || d.descriptor.name.is_empty()
             || d.descriptor.name.len() > 64
             || !d

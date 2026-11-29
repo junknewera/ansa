@@ -57,7 +57,7 @@ pub(super) fn descriptor(legacy: bool) -> Result<Descriptor> {
         description: if legacy {
             LEGACY_DESCRIPTION
         } else {
-            "Literal filename or content search. Content matches include a byte offset and the adjacent lines (up to 256 bytes on each side). Use visible exact preimages for edit_file or edit_file_batch. Read more with read_file. Use next_cursor with the same path, query and mode until null, including after an empty page. max_results: 1..50. Nested AGENTS.md scopes are listed separately."
+            "Literal name/content search (1..50 matches). Repeat path, query and mode with next_cursor until null, even after an empty page. Hits include byte offsets and adjacent lines (256 bytes per side). Edit exact context or use read_file for more. Lists nested AGENTS.md scopes."
         }.into(),
         schema,
     })

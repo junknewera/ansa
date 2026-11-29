@@ -5,7 +5,7 @@ use crate::{
     protocol::{json::Json, legacy_json_v1::sha256},
     provider::request::{Advertisement, Descriptor, Request},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) const NAME: &str = "delegate_task";
 pub(crate) const START: &str = "start_agent";
@@ -17,7 +17,7 @@ pub(crate) type Delegate = Arc<
         + Sync,
 >;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Revision {
     V1,
     V2,
@@ -32,6 +32,23 @@ impl Revision {
             "ansa_delegate_v3" => Ok(Self::V3),
             _ => Err("delegate_revision"),
         }
+    }
+
+    pub(crate) fn for_new_lead(base: &Advertisement) -> Result<Self, &'static str> {
+        if base.descriptors.iter().any(|d| d.name == NAME) {
+            return Err("delegate_catalog_conflict");
+        }
+        Ok(
+            if base
+                .descriptors
+                .iter()
+                .any(|d| matches!(d.name.as_str(), START | STATUS | STEER))
+            {
+                Self::V2
+            } else {
+                Self::V3
+            },
+        )
     }
 
     pub(crate) fn advertised(tools: &Advertisement) -> Result<Self, &'static str> {
@@ -106,12 +123,19 @@ pub(crate) fn assignment<'a>(
     })
 }
 
-/// The journal's base catalogue stays immutable. Only an orchestration turn
-/// advertises this extra compiled tool, including in pre-existing sessions.
-pub(crate) fn advertise(
-    base: &Advertisement,
-    revision: Revision,
-) -> Result<Advertisement, &'static str> {
+fn extension(revision: Revision) -> &'static [Descriptor] {
+    static V1: OnceLock<Vec<Descriptor>> = OnceLock::new();
+    static V2: OnceLock<Vec<Descriptor>> = OnceLock::new();
+    static V3: OnceLock<Vec<Descriptor>> = OnceLock::new();
+    let slot = match revision {
+        Revision::V1 => &V1,
+        Revision::V2 => &V2,
+        Revision::V3 => &V3,
+    };
+    slot.get_or_init(|| build_extension(revision))
+}
+
+fn build_extension(revision: Revision) -> Vec<Descriptor> {
     let tool = descriptor(revision);
     let mut extra = Vec::new();
     if matches!(revision, Revision::V3) {
@@ -132,7 +156,30 @@ pub(crate) fn advertise(
         });
     }
     extra.push(tool);
-    if base.descriptors.len() + extra.len() > 64
+    extra
+}
+
+/// Only the compiled lead tools may extend a full base catalogue.
+pub(crate) fn fits_lead_catalogue(tools: &Advertisement) -> bool {
+    let Ok(revision) = Revision::advertised(tools) else {
+        return false;
+    };
+    let Some(base) = tools.descriptors.strip_suffix(extension(revision)) else {
+        return false;
+    };
+    base.len() <= Advertisement::MAX_BASE_TOOLS
+        && !base
+            .iter()
+            .any(|d| extension(revision).iter().any(|extra| extra.name == d.name))
+}
+
+/// The journal keeps the base catalogue unchanged across lead and ordinary turns.
+pub(crate) fn advertise(
+    base: &Advertisement,
+    revision: Revision,
+) -> Result<Advertisement, &'static str> {
+    let extra = extension(revision);
+    if base.descriptors.len() > Advertisement::MAX_BASE_TOOLS
         || base
             .descriptors
             .iter()
@@ -147,8 +194,71 @@ pub(crate) fn advertise(
         .collect::<Vec<_>>()
         .join("/");
     result.revision = sha256(format!("{}/{revisions}", base.revision).as_bytes());
-    result.descriptors.extend(extra);
+    result.descriptors.extend_from_slice(extra);
     Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn full_catalogues_keep_their_base_tools_and_only_accept_compiled_lead_extensions() {
+    use crate::provider::request::{Binding, Epoch};
+
+    let binding = Binding {
+        provider: "openai-siwc".into(),
+        account: "offline-fixture".into(),
+        requested_model: "gpt-6.1-sol".into(),
+        returned_model: "gpt-6.1-sol".into(),
+    };
+    let base_epoch = Epoch {
+        id: "full-catalogue".into(),
+        instructions: "Check the registered tools".into(),
+        exact_state: Json::parse("{}").unwrap(),
+    };
+    let catalogue = |count: usize| Advertisement {
+        revision: "registered".into(),
+        descriptors: (0..count)
+            .map(|i| Descriptor {
+                name: format!("registered_{i}"),
+                ..descriptor(Revision::V1)
+            })
+            .collect(),
+    };
+    for count in [60, 61, 63, 64] {
+        let base = catalogue(count);
+        let tools = advertise(&base, Revision::for_new_lead(&base).unwrap()).unwrap();
+        assert_eq!(&tools.descriptors[..count], &base.descriptors);
+        assert_eq!(tools.descriptors.len(), count + 4);
+        let epoch = Epoch {
+            exact_state: Json::object(vec![
+                ("purpose", Json::string("orchestration_lead").unwrap()),
+                ("tools_revision", Json::string(&tools.revision).unwrap()),
+            ])
+            .unwrap(),
+            ..base_epoch.clone()
+        };
+        let request = Request::new(binding.clone(), epoch.clone(), tools.clone(), vec![]).unwrap();
+        assert_eq!(Request::load(&request.save().unwrap()).unwrap(), request);
+        if count + 4 > Advertisement::MAX_BASE_TOOLS {
+            assert!(
+                Request::new(binding.clone(), base_epoch.clone(), tools.clone(), vec![]).is_err()
+            );
+            let mut altered = tools;
+            altered.descriptors[count].description.push('!');
+            assert!(Request::new(binding.clone(), epoch, altered, vec![]).is_err());
+        }
+    }
+    let mut reserved = catalogue(64);
+    reserved.descriptors[0].name = STATUS.into();
+    assert_eq!(Revision::for_new_lead(&reserved), Ok(Revision::V2));
+    assert!(fits_lead_catalogue(
+        &advertise(&reserved, Revision::V2).unwrap()
+    ));
+    reserved.descriptors[1].name = NAME.into();
+    assert_eq!(
+        Revision::for_new_lead(&reserved),
+        Err("delegate_catalog_conflict")
+    );
+    assert!(advertise(&catalogue(65), Revision::V3).is_err());
 }
 
 #[cfg(test)]

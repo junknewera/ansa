@@ -1,4 +1,5 @@
 //! Canonical append-only session v1. No executor or runtime bootstrap.
+pub(crate) mod agent_writes;
 pub mod catalog;
 pub mod codec_v1;
 pub(crate) mod evidence;

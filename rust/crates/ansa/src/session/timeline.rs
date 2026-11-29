@@ -785,6 +785,18 @@ impl Timeline {
                     Some(detail),
                 );
             }
+            "pause" if event.has("agent_write") => {
+                let writer = event.field("agent_write")?;
+                self.append(
+                    "notice",
+                    format!(
+                        "Agent {} stopped with an unknown write outcome ({})",
+                        writer.text_field("agent_id")?,
+                        writer.text_field("unknown_operation")?
+                    ),
+                    "paused",
+                );
+            }
             "resume" if event.has("unknown_operation") => {
                 let operation = event.text_field("unknown_operation")?;
                 if let Some(detail) = self.names.get_mut(operation)

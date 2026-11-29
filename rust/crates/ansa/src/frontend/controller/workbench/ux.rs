@@ -132,7 +132,7 @@ impl Workbench {
             for (id, helper) in delegates
                 .agents
                 .iter()
-                .filter(|(_, helper)| helper.parent == slot.id)
+                .filter(|(_, helper)| helper.accepts_messages(&slot.id))
             {
                 let action = if helper.line.activity.is_empty() {
                     &helper.line.title

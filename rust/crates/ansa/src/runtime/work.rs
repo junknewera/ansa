@@ -121,6 +121,11 @@ pub(crate) enum ProviderValue {
     Compacted(Box<CompactedContext>),
 }
 pub(crate) enum ToolJob {
+    CheckFinal {
+        identity: Identity,
+        writers: crate::session::agent_writes::AgentWrites,
+        stop: Cancel,
+    },
     Prepare {
         identity: Identity,
         state: Arc<State>,
@@ -130,6 +135,7 @@ pub(crate) enum ToolJob {
         identity: Identity,
         permit: DurableIntent,
         tools: Arc<Tools>,
+        agent_writes: crate::session::agent_writes::AgentWrites,
         stop: Cancel,
         lease_stop: Cancel,
     },
@@ -140,6 +146,7 @@ pub(crate) enum ToolJob {
     },
 }
 pub(crate) enum ToolValue {
+    FinalChecked(Option<crate::tools::registry::Outcome>),
     Plan(Vec<Invocation>),
     InvalidArguments {
         response_id: String,
@@ -234,6 +241,77 @@ pub(crate) fn not_started(invocation: &Invocation) -> SavedResult {
         dispatched: false,
     }
 }
+/// Runs on the tool worker, immediately before dispatch. A workspace
+/// mutation requires a settled receipt. The worker never waits for a child here.
+fn writer_barrier(
+    writers: &crate::session::agent_writes::AgentWrites,
+    inspect: Option<&InspectWriter>,
+    invocation: &Invocation,
+    read_only: bool,
+    stop: &Cancel,
+) -> Option<crate::tools::registry::Outcome> {
+    use crate::tools::delegation;
+    let control = matches!(
+        (invocation.name.as_str(), invocation.revision.as_str()),
+        (delegation::STATUS, "ansa_agent_status_v1") | (delegation::STEER, "ansa_steer_agent_v1")
+    );
+    let assignment = match invocation.name.as_str() {
+        delegation::START => invocation.revision == "ansa_start_agent_v1",
+        delegation::NAME => delegation::Revision::parse(&invocation.revision).is_ok(),
+        _ => false,
+    };
+    if read_only
+        || control
+        || assignment
+            && invocation
+                .arguments
+                .field("paths")
+                .and_then(Json::elements)
+                .is_ok_and(|p| p.is_empty())
+    {
+        return None;
+    }
+    check_writers(writers, inspect, stop)
+}
+
+fn check_writers(
+    writers: &crate::session::agent_writes::AgentWrites,
+    inspect: Option<&InspectWriter>,
+    stop: &Cancel,
+) -> Option<crate::tools::registry::Outcome> {
+    use crate::tools::registry::Outcome;
+    for (id, writer) in writers.iter() {
+        if stop.cancelled() {
+            return Some(Outcome::not_started());
+        }
+        let observed = inspect
+            .ok_or("delegate_inspection_unavailable")
+            .and_then(|inspect| inspect(id, &writer.origin, stop));
+        // If the archive itself is unavailable, its launch is the last durable identity.
+        let (live, unknown) = observed.unwrap_or_else(|_| (false, Some(writer.origin.clone())));
+        if stop.cancelled() {
+            return Some(Outcome::not_started());
+        }
+        if let Some(operation) = unknown
+            && writer.acknowledged.as_deref() != Some(&operation)
+        {
+            return Some(crate::session::agent_writes::unknown_outcome(
+                id,
+                &writer.origin,
+                &operation,
+                false,
+            ));
+        }
+        if live {
+            return Some(Outcome::failed_known(serde_json::json!({
+                "error":"agent_still_writing", "agent_id":id, "applied":false,
+                "message":"Wait for the helper with agent_status(wait=true) before changing the workspace."
+            }).to_string()));
+        }
+    }
+    None
+}
+
 fn outcome(invocation: &Invocation, value: crate::tools::registry::Outcome) -> SavedResult {
     let fallback = || SavedResult {
         result: ToolResult::new(
@@ -595,12 +673,20 @@ impl Workers {
         workers.tool = Some(sender);
         let channel = done.clone();
         let tool_gate = gate.clone();
+        let inspect_writer = options
+            .delegate_scope
+            .as_ref()
+            .map(|s| s.inspect_writer.clone());
         workers.joins.push(
             thread::Builder::new()
                 .name("ansa-tool".into())
                 .spawn(move || {
                     while let Ok(job) = receiver.recv() {
                         let (identity, result) = match job {
+                            ToolJob::CheckFinal { identity, writers, stop } => {
+                                let result = guarded(|| Ok(ToolValue::FinalChecked(check_writers(&writers, inspect_writer.as_ref(), &stop))));
+                                (identity, result)
+                            }
                             ToolJob::Prepare {
                                 identity,
                                 state,
@@ -683,6 +769,7 @@ impl Workers {
                                 identity,
                                 permit,
                                 tools,
+                                agent_writes,
                                 stop,
                                 lease_stop,
                             } => {
@@ -726,6 +813,12 @@ impl Workers {
                                                     let policy = tools
                                                         .policy(&invocation.name)
                                                         .ok_or("unknown_tool")?;
+                                                    if let Some(blocked) = writer_barrier(
+                                                        &agent_writes, inspect_writer.as_ref(), &invocation,
+                                                        policy.read_only, &combined
+                                                    ) {
+                                                        return Ok(blocked);
+                                                    }
                                                     Ok::<_, &'static str>(
                                                         if let Some(invoke) = &policy.invoke {
                                                             invoke(&invocation, &combined)
@@ -872,3 +965,6 @@ impl Drop for Workers {
         }
     }
 }
+
+#[cfg(test)]
+mod agent_write_tests;

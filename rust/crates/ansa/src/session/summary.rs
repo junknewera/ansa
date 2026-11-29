@@ -358,6 +358,7 @@ pub(crate) fn read(
                         "session_diagnostic",
                     )?;
                     paused = true;
+                    unknown_effect |= event.has("agent_write");
                     summary.status = if unknown_effect {
                         SummaryStatus::Unknown
                     } else {

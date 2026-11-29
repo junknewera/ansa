@@ -65,7 +65,9 @@ impl Drop for PublishedAgent {
             live.agents.remove(&self.id);
             live.completed += 1;
         });
-        if let Some(active) = &self.active { active.send_modify(|n| *n -= 1); }
+        if let Some(active) = &self.active {
+            active.send_modify(|n| *n -= 1);
+        }
     }
 }
 
@@ -82,13 +84,28 @@ impl Factory {
             let jobs = Arc::new(Mutex::new(Background::default()));
             let (active, receiver) = tokio::sync::watch::channel(0);
             let scope = jobs.clone();
+            let inspector = self.clone();
+            let inspected_parent = parent.clone();
             options.delegate_scope = Some(crate::runtime::DelegateScope {
                 active: receiver,
+                inspect_writer: Arc::new(move |id, origin, stop| {
+                    let (view, live) = inspector.assignment_view(&inspected_parent, id, stop)?;
+                    if view
+                        .origin_operation
+                        .as_deref()
+                        .is_some_and(|saved| saved != origin)
+                    {
+                        return Err("agent_origin_mismatch");
+                    }
+                    Ok((live, view.unknown_operation.clone()))
+                }),
                 cancel: Arc::new(move || {
                     // The tool executor holds this lock only for admission and publication.
                     // If publication is in progress, its worker/registry update wakes the owner.
                     if let Ok(jobs) = scope.try_lock() {
-                        for job in &jobs.0 { job.stop.cancel(); }
+                        for job in &jobs.0 {
+                            job.stop.cancel();
+                        }
                     }
                 }),
             });
@@ -99,7 +116,6 @@ impl Factory {
                 ) {
                     return factory
                         .control_agent(&parent, invocation, stop)
-                        .map(|v| Outcome::succeeded(v.to_string()))
                         .unwrap_or_else(|e| Outcome::failed_known(e.into()));
                 }
                 factory.delegate(
@@ -170,6 +186,7 @@ impl Factory {
                 ChildKind::Direct {
                     writer: shared_writer,
                     reads: scope.reads,
+                    origin: background.then(|| invocation.operation.clone()),
                 },
                 &stop,
             )?;
@@ -217,8 +234,14 @@ impl Factory {
                     },
                 );
             });
-            if let Some(count) = &worker_count { count.send_modify(|n| *n += 1); }
-            let _published = PublishedAgent { id: worker_id.clone(), live: live.clone(), active: worker_count };
+            if let Some(count) = &worker_count {
+                count.send_modify(|n| *n += 1);
+            }
+            let _published = PublishedAgent {
+                id: worker_id.clone(),
+                live: live.clone(),
+                active: worker_count,
+            };
             reactor.block_on(run_child(child, step, &worker_stop, |receipt| {
                 let action =
                     super::super::orchestration::latest_action(receipt).unwrap_or_default();
@@ -273,7 +296,7 @@ impl Factory {
         parent: &str,
         invocation: &crate::tools::invocation::Invocation,
         stop: &Cancel,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<Outcome> {
         let id = invocation.arguments.text_field("agent_id")?;
         stop.check()?;
         if invocation.name == delegation::STEER {
@@ -290,7 +313,9 @@ impl Factory {
                     command.clone(),
                     invocation.arguments.text_field("text")?,
                 ))?;
-            return Ok(serde_json::json!({"agent_id":id,"command":command.0,"state":"queued"}));
+            return Ok(Outcome::succeeded(
+                serde_json::json!({"agent_id":id,"command":command.0,"state":"queued"}).to_string(),
+            ));
         }
         let active = || {
             self.live_delegates
@@ -305,9 +330,67 @@ impl Factory {
                 stop.wait(Duration::from_millis(40));
             }
         }
-        self.agent_archive(id, parent, None, stop)?
-            .ok_or("missing_agent_archive")?
-            .observation(id, invocation.arguments.usize_field("cursor")?, active())
+        let (view, live) = self.assignment_view(parent, id, stop)?;
+        view.status_outcome(id, invocation.arguments.usize_field("cursor")?, live)
+    }
+
+    pub(super) fn assignment_view(
+        &self,
+        parent: &str,
+        id: &str,
+        stop: &Cancel,
+    ) -> Result<(Arc<crate::runtime::AssignmentView>, bool)> {
+        loop {
+            stop.check()?;
+            let member = self
+                .live_delegates
+                .borrow()
+                .agents
+                .get(id)
+                .filter(|helper| helper.parent == parent)
+                .map(|helper| helper.control.clone());
+            let Some(control) = member else {
+                break;
+            };
+            let Some((handle, target)) = control else {
+                // Admission has published the id, but the child has not accepted its assignment.
+                stop.wait(Duration::from_millis(10));
+                continue;
+            };
+            let reactor = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .map_err(|_| "delegation_runtime")?;
+            match reactor.block_on(handle.assignment_view(target)) {
+                Ok(view) => return Ok((Arc::new(view), true)),
+                Err("runtime_closed") => stop.wait(Duration::from_millis(10)),
+                Err(code) => return Err(code),
+            }
+        }
+        // A settled assignment has no active writer. Cache one frozen projection per worker slot
+        // so moving its read cursor need only validate the captured journal part identities.
+        let previous = self
+            .assignment_cache
+            .lock()
+            .map_err(|_| "agent_registry")?
+            .iter()
+            .find(|(p, c, _)| p == parent && c == id)
+            .map(|(_, _, archived)| archived.clone());
+        let archived = match self.agent_archive(id, parent, previous.as_ref(), stop)? {
+            Some(archived) => {
+                let mut cache = self.assignment_cache.lock().map_err(|_| "agent_registry")?;
+                cache.retain(|(p, c, _)| p != parent || c != id);
+                if cache.len() >= crate::orchestration::plan::ACTIVE_CHILDREN {
+                    cache.pop_front();
+                }
+                cache.push_back((parent.into(), id.into(), archived.clone()));
+                archived
+            }
+            None => previous.ok_or("missing_agent_archive")?,
+        };
+        Ok((
+            archived.assignment.ok_or("agent_assignment_not_found")?,
+            false,
+        ))
     }
 
     pub(in crate::frontend) async fn steer_agent(
@@ -353,20 +436,116 @@ impl Factory {
         command: &CommandId,
         stop: &Cancel,
     ) -> Result<()> {
-        let mut archive = None;
         loop {
-            stop.check()?;
-            let live = self.live_delegates.borrow().agents.contains_key(id);
-            if let Some(current) = self.agent_archive(id, parent, archive.as_ref(), stop)? {
-                archive = Some(current);
-            }
-            match archive.as_ref().and_then(|a| a.delivery(command)) {
+            let (view, live) = self.assignment_view(parent, id, stop)?;
+            match view.delivery(command) {
                 Some("delivered") => return Ok(()),
-                Some("queued") if live => stop.wait(Duration::from_millis(100)),
+                // Admission may have replied before its journal append reaches the projection.
+                None | Some("queued") if live => stop.wait(Duration::from_millis(100)),
                 _ => return Err("agent_message_undelivered"),
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn archived_assignment_over_64_mib_keeps_its_report_across_cursors() {
+    struct TestDirectory(PathBuf);
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = TestDirectory(std::env::temp_dir().join(format!(
+        "ansa-large-assignment-{}",
+        crate::auth::pkce::random_token(16).unwrap()
+    )));
+    ansa_linux::fs::create_private(&root.0).unwrap();
+    let settings = crate::config::load_agent_settings(&root.0, &root.0).unwrap();
+    let binding = app::binding();
+    let factory = Factory::new(
+        settings,
+        root.0.join("auth"),
+        true,
+        binding.account.clone(),
+        None,
+    );
+    let catalog = factory.settings.catalog(factory.profile()).unwrap();
+    let parent = catalog.create_kind("main", None).unwrap();
+    let source = Request::new(
+        binding,
+        agent_epoch(&factory.settings).unwrap(),
+        crate::tools::registry::Registry::new()
+            .snapshot()
+            .advertisement()
+            .clone(),
+        vec![],
+    )
+    .unwrap();
+    let stop = Cancel::default();
+    let step = Step {
+        id: "delegate".into(),
+        task: "Direct fixture physical task".into(),
+        access: Access::Read,
+        paths: vec![],
+        depends_on: vec![],
+        acceptance: String::new(),
+    };
+    let child = factory
+        .create_orchestration_child(
+            &parent.id,
+            &factory.settings.cwd,
+            &step,
+            &source,
+            None,
+            &[],
+            ChildKind::Direct {
+                writer: None,
+                reads: vec![],
+                origin: Some("fixture-origin".into()),
+            },
+            &stop,
+        )
+        .unwrap();
+    let id = child.selected.id.clone();
+    let directory = child.selected.directory.clone();
+    let outcome = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(run_child(child, step, &stop, |_| {}));
+    assert_eq!(
+        outcome.execution(),
+        crate::provider::replay::Execution::Succeeded
+    );
+    let mut writer = Journal::open(&directory, |_| Ok(()), None).unwrap();
+    let padding = Json::string(&"x".repeat(1024 * 1024)).unwrap();
+    for n in 0..65 {
+        writer
+            .append(
+                &Json::object(vec![
+                    ("kind", Json::string("autocompact_selected").unwrap()),
+                    ("command", Json::string(&format!("padding-{n}")).unwrap()),
+                    ("autocompact_percent", Json::parse("50").unwrap()),
+                    ("padding", padding.clone()),
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    drop(writer);
+    let (first, live) = factory.assignment_view(&parent.id, &id, &stop).unwrap();
+    assert!(!live);
+    let (next, live) = factory.assignment_view(&parent.id, &id, &stop).unwrap();
+    assert!(!live && Arc::ptr_eq(&first, &next));
+    let end = first.observation(&id, 0, false).unwrap()["next_cursor"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(
+        next.observation(&id, end, live).unwrap()["report"]["summary"],
+        "A person needs to be present."
+    );
 }
 
 async fn run_child(

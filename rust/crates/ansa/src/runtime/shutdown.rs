@@ -19,13 +19,20 @@ pub(crate) struct ChildLookup {
     pub submit: Submit,
     pub reply: oneshot::Sender<Result<ChildAttempt>>,
 }
+pub(crate) enum ChildQuery {
+    Attempt(ChildLookup),
+    Assignment {
+        target: RequestId,
+        reply: oneshot::Sender<Result<AssignmentView>>,
+    },
+}
 pub(crate) struct Mailboxes {
     pub submits: mpsc::Receiver<Envelope>,
     pub cancel: mpsc::Receiver<Envelope>,
     pub snapshot: mpsc::Receiver<Envelope>,
     pub resume: mpsc::Receiver<Envelope>,
     pub transcript: mpsc::Receiver<Envelope>,
-    pub child: mpsc::Receiver<ChildLookup>,
+    pub child: mpsc::Receiver<ChildQuery>,
 }
 pub(crate) struct Closing {
     pub mode: AtomicU8,
@@ -41,7 +48,7 @@ pub struct Handle {
     snapshot: mpsc::Sender<Envelope>,
     resume: mpsc::Sender<Envelope>,
     transcript: mpsc::Sender<Envelope>,
-    child: mpsc::Sender<ChildLookup>,
+    child: mpsc::Sender<ChildQuery>,
     pub(crate) closing: Arc<Closing>,
     pub(crate) outbox: Arc<Outbox>,
     pub(crate) gate: Arc<Gate>,
@@ -177,16 +184,25 @@ impl Handle {
         }
         let (reply, result) = oneshot::channel();
         self.child
-            .try_send(ChildLookup {
+            .send(ChildQuery::Attempt(ChildLookup {
                 command,
                 turn,
                 submit,
                 reply,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => "child_lookup_busy",
-                mpsc::error::TrySendError::Closed(_) => "runtime_closed",
-            })?;
+            }))
+            .await
+            .map_err(|_| "runtime_closed")?;
+        result.await.map_err(|_| "runtime_closed")?
+    }
+    pub(crate) async fn assignment_view(&self, target: RequestId) -> Result<AssignmentView> {
+        if self.closing.mode.load(Ordering::Acquire) != 0 {
+            return Err("runtime_closed");
+        }
+        let (reply, result) = oneshot::channel();
+        self.child
+            .send(ChildQuery::Assignment { target, reply })
+            .await
+            .map_err(|_| "runtime_closed")?;
         result.await.map_err(|_| "runtime_closed")?
     }
     pub fn close_input(&self) {
@@ -366,6 +382,39 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use std::{future::Future, task::Poll};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_observation_cannot_fail_the_assignment_workers_receipt() {
+        let (handle, mut actor) = Handle::test_channels();
+        let mut observation = Box::pin(handle.assignment_view("request".into()));
+        let mut receipt = Box::pin(handle.child_attempt(
+            "assignment".into(),
+            "task".into(),
+            Submit {
+                text: "read".into(),
+                mode: AgentMode::Plan,
+            },
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(observation.as_mut().poll(cx).is_pending());
+            assert!(receipt.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let ChildQuery::Assignment { reply, .. } = actor.child.try_recv().unwrap() else {
+            panic!("expected the observation in the sole mailbox slot");
+        };
+        let _ = reply.send(Err("observation_served"));
+        assert!(matches!(observation.await, Err("observation_served")));
+        let owner = async {
+            let Some(ChildQuery::Attempt(query)) = actor.child.recv().await else {
+                panic!("the worker receipt must wait for an available slot");
+            };
+            let _ = query.reply.send(Err("receipt_served"));
+        };
+        let (answer, ()) = tokio::join!(receipt, owner);
+        assert!(matches!(answer, Err("receipt_served")));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn full_cancel_slot_never_acknowledges_an_unaccepted_request() {

@@ -87,11 +87,17 @@ jobs:
         run: |
           python3 -B tests/carbon_workspace_pty.py \
             --binary rust/target/debug/examples/frontend_adapter \
+            --case async-agent-steering \
+            --case async-agent-early-final \
+            --case async-agent-pause \
+            --case async-agent-cancel \
+            --case async-agent-exit \
             --case siwc-orchestration-direct \
             --case siwc-direct-edit-check \
             --case siwc-terminal-progress \
             --case siwc-terminal-exec \
             --case siwc-shell-colors \
+            --case siwc-public-summary \
             --case siwc-public-progress \
             --case siwc-orchestrate-plus \
             --case siwc-orchestrate-plus-budget \
@@ -105,7 +111,6 @@ jobs:
         run: |
           python3 -B tests/carbon_workspace_pty.py \
             --binary rust/target/debug/ansa \
-            --case async-agent-steering \
             --case orchestration-direct \
             --case mouse-history-send-child-escape \
             --case slash-completion-help \

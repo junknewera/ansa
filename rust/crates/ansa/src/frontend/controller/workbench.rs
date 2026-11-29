@@ -3307,7 +3307,7 @@ impl Workbench {
                     .borrow()
                     .agents
                     .get(agent)
-                    .is_some_and(|helper| helper.parent == slot.id)
+                    .is_some_and(|helper| helper.accepts_messages(&slot.id))
                 {
                     self.report(io, "This helper is not running in this conversation");
                     return (false, false);

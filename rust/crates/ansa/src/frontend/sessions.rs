@@ -26,12 +26,18 @@ use std::{
 };
 mod agent_transcript;
 mod delegate;
+type AssignmentCache = std::collections::VecDeque<(String, String, agent_transcript::AgentArchive)>;
 pub(super) struct LiveDelegate {
     pub parent: String,
     pub operation: String,
     pub background: bool,
     pub line: super::carbon::AgentLine,
     control: Option<(crate::runtime::Handle, crate::runtime::RequestId)>,
+}
+impl LiveDelegate {
+    pub(super) fn accepts_messages(&self, parent: &str) -> bool {
+        self.parent == parent && self.control.is_some()
+    }
 }
 #[derive(Default)]
 pub(super) struct LiveDelegates {
@@ -48,6 +54,7 @@ enum ChildKind {
     Direct {
         writer: Option<WorkspaceWriter>,
         reads: Vec<String>,
+        origin: Option<String>,
     },
     PlanStep,
     Conversation,
@@ -87,6 +94,7 @@ pub struct Factory {
     stop: Cancel,
     auth: Option<Arc<AuthManager>>,
     siwc_lane: SiwcLane,
+    assignment_cache: Arc<Mutex<AssignmentCache>>,
     pub(super) live_delegates: tokio::sync::watch::Sender<LiveDelegates>,
     editor: Option<(PathBuf, Arc<crate::tools::editor_context::EditorHub>)>,
     carbon_frontend: bool,
@@ -122,6 +130,7 @@ impl Factory {
             stop: Cancel::default(),
             auth,
             siwc_lane: SiwcLane::default(),
+            assignment_cache: Arc::default(),
             live_delegates: tokio::sync::watch::channel(LiveDelegates::default()).0,
             editor: None,
             carbon_frontend: false,
@@ -888,6 +897,7 @@ impl Factory {
         epoch.instructions.push_str(concat!(
             "\nYou are a helper assigned one approved task. Use the advertised tools to complete it, ",
             "then provide the coordinator with a concise result and supporting evidence. ",
+            "When a finding or a wait affects the task, give the coordinator a brief public update before the next tool call. ",
             "Use the blocked status if information or authorized access is missing."
         ));
         if let Some(dependencies) = dependencies {
@@ -918,6 +928,15 @@ impl Factory {
             .with("orchestration_parent", Json::string(parent)?)?
             .with("orchestration_writes", paths(writes)?)?
             .with("orchestration_reads", paths(reads)?)?;
+        if let ChildKind::Direct {
+            origin: Some(operation),
+            ..
+        } = &kind
+        {
+            epoch.exact_state = epoch
+                .exact_state
+                .with("orchestration_origin_operation", Json::string(operation)?)?;
+        }
         if assignment.access == crate::orchestration::plan::Access::Read
             && reads.is_empty()
             && workspace == self.settings.cwd

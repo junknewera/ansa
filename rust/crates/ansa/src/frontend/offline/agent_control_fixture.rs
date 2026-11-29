@@ -11,7 +11,11 @@ pub(super) fn items(request: &Request, stop: &Cancel) -> Result<Option<Vec<Json>
             .then(|| item.text_field("content").ok())
             .flatten()
     });
-    if !matches!(first, Some(PARENT | CHILD)) {
+    let parent = matches!(
+        first,
+        Some(PARENT | "ASYNC_AGENT_EARLY_FINAL" | "ASYNC_AGENT_FAILURE" | "ASYNC_AGENT_HOLD")
+    );
+    if !parent && first != Some(CHILD) {
         return Ok(None);
     }
     let id = sha256(request.save()?.dump().as_bytes());
@@ -42,7 +46,37 @@ pub(super) fn items(request: &Request, stop: &Cancel) -> Result<Option<Vec<Json>
         }
         Ok(())
     };
-    if first == Some(PARENT) {
+    if parent {
+        if let Some(id) = request
+            .input
+            .iter()
+            .rev()
+            .filter(|item| item.text_field("role") == Ok("user"))
+            .find_map(|item| {
+                item.text_field("content")
+                    .ok()?
+                    .strip_prefix("ASYNC_AGENT_REOPEN ")
+            })
+        {
+            return Ok(Some(
+                if request
+                    .input
+                    .last()
+                    .is_some_and(|item| item.text_field("role") == Ok("user"))
+                {
+                    vec![call(
+                        "agent_status",
+                        json!({"agent_id":id,"cursor":0,"wait":true}),
+                    )?]
+                } else if outputs.last().is_some_and(|o| {
+                    o["active"] == false && o["report"]["summary"] == "SECOND_CONTENT_CONFIRMED"
+                }) {
+                    vec![message("ARCHIVED_AGENT_CONFIRMED")?]
+                } else {
+                    return Err("fixture_archived_agent");
+                },
+            ));
+        }
         let agent_id = outputs.first().and_then(|o| o["agent_id"].as_str());
         let items = match outputs.as_slice() {
             [] => vec![call(
@@ -51,6 +85,16 @@ pub(super) fn items(request: &Request, stop: &Cancel) -> Result<Option<Vec<Json>
             )?],
             [_] => {
                 wait_until(&|| milestone.exists())?;
+                match first {
+                    Some("ASYNC_AGENT_EARLY_FINAL") => {
+                        return Ok(Some(vec![message("LEAD_EARLY_FINAL")?]));
+                    }
+                    Some("ASYNC_AGENT_FAILURE") => return Err("fixture_parent_failure"),
+                    Some("ASYNC_AGENT_HOLD") => {
+                        wait_until(&|| !cwd.join("hold-parent-response").exists())?;
+                    }
+                    _ => {}
+                }
                 vec![call(
                     "agent_status",
                     json!({"agent_id":agent_id,"cursor":0,"wait":false}),

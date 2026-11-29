@@ -317,55 +317,66 @@ fn edit_receipt(
     })
 }
 
-pub(crate) fn register(registry: &mut Registry, host: Arc<Host>) -> Result<()> {
-    let single = Descriptor {
-            name: "edit_file".into(),
-            description: "Replace exactly one old_text occurrence in a regular UTF-8 file up to 1 MiB. To create a new file, use empty old_text; the path must not exist. Read the file first. Keep old_text and new_text within 16 KiB each. Results include whole-file SHA-256 values and either complete before/after text or the changed fragment and its byte offset. Dotenv, credentials, links and ansa state are excluded. instruction_token identifies applicable AGENTS.md instructions.".into(),
-            revision: REVISION.into(),
-            schema: schema(&[("path", "string"), ("old_text", "string"), ("new_text", "string")])?,
-        };
+pub(super) fn register(registry: &mut Registry, host: Arc<Host>) -> Result<()> {
+    let descriptor = Descriptor {
+        name: "edit_file".into(),
+        description: "Replace exactly one old_text occurrence in a regular UTF-8 file up to 1 MiB. To create a new file, use empty old_text; the path must not exist. Read the file first. Keep old_text and new_text within 16 KiB each. Results include whole-file SHA-256 values and either complete before/after text or the changed fragment and its byte offset. Dotenv, credentials, links and ansa state are excluded. instruction_token identifies applicable AGENTS.md instructions.".into(),
+        revision: REVISION.into(),
+        schema: schema(&[("path", "string"), ("old_text", "string"), ("new_text", "string")])?,
+    };
+    register_edit(registry, host, descriptor, edit_argument_hint)
+}
+
+pub(super) fn register_batch_if_room(registry: &mut Registry, host: Arc<Host>) -> Result<()> {
+    if !registry.has_tool_slot() {
+        return Ok(());
+    }
     let batch_schema = schema(&[("path", "string"), ("edits", "array")])?;
     let properties = batch_schema.field("properties")?.with("edits", Json::parse(
         r#"{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}"#)?)?;
-    let batch = Descriptor {
-        name: "edit_file_batch".into(), revision: BATCH_REVISION.into(),
+    let descriptor = Descriptor {
+        name: "edit_file_batch".into(),
+        revision: BATCH_REVISION.into(),
         description: "Apply 1..32 non-overlapping replacements in an existing file in one publication. Each old_text must be nonempty and unique in the original file. A missing or overlapping preimage rejects every edit. Split larger sets into smaller batches. Same path, size and instruction_token rules as edit_file. Returns offsets in original file order and whole-file hashes.".into(),
         schema: batch_schema.with("properties", properties)?,
     };
-    for descriptor in [single, batch] {
-        let host = host.clone();
-        let hint = if descriptor.revision == BATCH_REVISION {
-            batch_argument_hint
-        } else {
-            edit_argument_hint
-        };
-        registry.register_with_policy(
-            Definition {
-                descriptor,
-                validator: Arc::new(move |args| hint(args).is_none()),
-                // The legacy no-journal executor cannot publish a file.
-                executor: Arc::new(|_| rejection("durable_checkpoint_required")),
-            },
-            Policy {
-                argument_hint: Some(Arc::new(hint)),
-                requires_journal: true,
-                read_only: false,
-                invoke: Some(Arc::new(move |invocation, stop| match invocation.save() {
-                    Ok(exact) => host.edit_owned(
-                        &invocation.arguments,
-                        stop,
-                        &sha256(exact.dump().as_bytes()),
-                        &invocation.revision,
-                    ),
-                    Err(code) => rejection(code),
-                })),
-                // An interrupted publication has no safely replayable external effect.
-                // The canonical pending intent remains unknown until reconciliation.
-                recover: Some(Arc::new(|_| Ok(None))),
-            },
-        )?;
+    match register_edit(registry, host, descriptor, batch_argument_hint) {
+        // The registry rolls back a descriptor that exceeds its JSON frame.
+        Err("json_build_limit" | "json_structure_limit") => Ok(()),
+        result => result,
     }
-    Ok(())
+}
+
+fn register_edit(
+    registry: &mut Registry,
+    host: Arc<Host>,
+    descriptor: Descriptor,
+    hint: fn(&Json) -> Option<&'static str>,
+) -> Result<()> {
+    registry.register_with_policy(
+        Definition {
+            descriptor,
+            validator: Arc::new(move |args| hint(args).is_none()),
+            // The legacy no-journal executor cannot publish a file.
+            executor: Arc::new(|_| rejection("durable_checkpoint_required")),
+        },
+        Policy {
+            argument_hint: Some(Arc::new(hint)),
+            requires_journal: true,
+            read_only: false,
+            invoke: Some(Arc::new(move |invocation, stop| match invocation.save() {
+                Ok(exact) => host.edit_owned(
+                    &invocation.arguments,
+                    stop,
+                    &sha256(exact.dump().as_bytes()),
+                    &invocation.revision,
+                ),
+                Err(code) => rejection(code),
+            })),
+            // An interrupted publication has no safely replayable external effect.
+            recover: Some(Arc::new(|_| Ok(None))),
+        },
+    )
 }
 
 fn batch_argument_hint(args: &Json) -> Option<&'static str> {
@@ -513,6 +524,84 @@ mod tests {
             )
             .unwrap()
         }
+    }
+
+    #[test]
+    fn optional_batch_preserves_full_configured_and_saved_catalogues() {
+        use crate::provider::request::Advertisement;
+        use crate::tools::files::{LocalExtensions, local_tools_extended};
+
+        let root = Root::new();
+        let host = root.host();
+        let base = root.snapshot(&host);
+        let template = base.definition("get_test_value").unwrap();
+        let configured = |count| {
+            local_tools_extended(
+                host.settings.clone(),
+                host.epoch.clone(),
+                &host.session,
+                &host.auth,
+                &std::env::current_exe().unwrap(),
+                LocalExtensions {
+                    editor: None,
+                    shared_writer: None,
+                },
+                |registry| {
+                    for i in 0..count {
+                        let mut tool = template.clone();
+                        tool.descriptor.name = format!("mcp_fixture_{i}");
+                        registry.register(tool)?;
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let required = base
+            .without_tool("edit_file_batch")
+            .advertisement()
+            .descriptors
+            .len();
+        let slots = Advertisement::MAX_BASE_TOOLS - required;
+        let almost_full = configured(slots - 1).unwrap();
+        assert_eq!(
+            almost_full.advertisement().descriptors.len(),
+            Advertisement::MAX_BASE_TOOLS
+        );
+        assert_eq!(
+            almost_full.advertisement().descriptors.last().unwrap().name,
+            "edit_file_batch"
+        );
+
+        let full = configured(slots).unwrap();
+        assert!(full.definition("edit_file_batch").is_none());
+        assert!(full.definition("edit_file").is_some());
+        for i in 0..slots {
+            assert!(full.definition(&format!("mcp_fixture_{i}")).is_some());
+        }
+        assert!(matches!(
+            configured(slots + 1),
+            Err("invalid_tool_registration")
+        ));
+
+        // Construct the old full registry with its v2 search descriptor and
+        // original policies. Resume and fork validate this exact advertisement.
+        let mut prior = Registry::new();
+        for definition in &full.definitions {
+            let mut tool = definition.clone();
+            let policy = full.policy(&tool.descriptor.name).unwrap().clone();
+            if tool.descriptor.name == "search_files" {
+                tool.descriptor =
+                    crate::tools::search::legacy_descriptor(&tool.descriptor, "ansa_search_v2")
+                        .unwrap();
+            }
+            prior.register_with_policy(tool, policy).unwrap();
+        }
+        let prior = prior.snapshot();
+        let restored = configured(slots)
+            .unwrap()
+            .compatible(prior.advertisement())
+            .unwrap();
+        assert_eq!(restored.advertisement(), prior.advertisement());
     }
 
     #[test]

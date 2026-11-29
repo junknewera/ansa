@@ -749,6 +749,9 @@ fn register_local_tools(
     })),recover:Some(Arc::new(move |invocation|recovery.processes.recover_in(invocation, Some(&recovery.settings.directory.join("terminal-workspaces"))))),..Policy::default()})?;
     registry.register_with_policy(Definition {descriptor:Descriptor{name:"get_test_value".into(),description:"Return a fixed test JSON value without side effects".into(),revision:"1".into(),schema:Json::parse(r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#)?},validator:Arc::new(|_|true),executor:Arc::new(|_|Outcome::succeeded(r#"{"ok":true,"value":"OMH_FIXED_VALUE_42"}"#.into()))},Policy {read_only:true,..Policy::default()})?;
     extend(&mut registry)?;
+    // Restoring a full MCP catalogue must keep every pinned tool. The single
+    // edit operation is available when the optional batch would exceed capacity.
+    super::edit::register_batch_if_room(&mut registry, host)?;
     Ok(registry.snapshot())
 }
 

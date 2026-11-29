@@ -589,11 +589,8 @@ pub(crate) fn decode(request: &Request, response: &Value) -> Result<AdmittedResp
                 .ok_or("openrouter_mixed_output")?;
             if !text.trim().is_empty() {
                 match request.final_format() {
-                    None => items.push(json!({"type":"message","phase":"commentary","id":format!("msg_{id}"),
+                    None | Some(FinalFormat::ChildResult) => items.push(json!({"type":"message","phase":"commentary","id":format!("msg_{id}"),
                         "role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]})),
-                    // A structured child still finishes with a schema-checked
-                    // report; free text accompanying its tool call is discarded.
-                    Some(FinalFormat::ChildResult) => {}
                     _ => return Err("openrouter_mixed_output"),
                 }
             }
@@ -723,6 +720,49 @@ mod tests {
         let wire = base_body(&request.with_input(input).unwrap(), "system").unwrap();
         assert_eq!(wire["messages"][1], message);
         assert_eq!(wire["messages"][2]["role"], "tool");
+    }
+
+    #[test]
+    fn child_tool_commentary_reaches_the_public_transcript_before_the_strict_report() {
+        let router = OpenRouter::new(
+            Secret::new("synthetic-fixture-key-0123456789".into()),
+            Arc::new(|_, _| unreachable!()),
+        )
+        .unwrap();
+        let request = request(&router).with_final_format(Some(FinalFormat::ChildResult));
+        let mut raw = json!({"id":"checking","model":MODEL,"provider":PROVIDER,"choices":[{
+            "finish_reason":"tool_calls", "message":{"role":"assistant","content":"Checking the build.",
+            "tool_calls":[{"type":"function","id":"check","function":{"name":"get_test_value","arguments":"{}"}}]}}]});
+        let admitted = decode(&request, &raw).unwrap();
+        assert_eq!(admitted.child_result(), Err("child_result_not_final"));
+        let mut timeline = crate::session::timeline::Timeline::default();
+        timeline
+            .observe(
+                &Json::object(vec![
+                    ("kind", Json::string("response").unwrap()),
+                    ("response", native::save(&admitted).unwrap()),
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+        let page = timeline.page(crate::provider::contracts::GetTranscript {
+            before: 0,
+            limit: 16,
+            forward: true,
+        });
+        let [entry] = &page.entries[..] else {
+            panic!("expected one public update")
+        };
+        assert_eq!(
+            (entry.role.as_str(), entry.text.as_str()),
+            ("assistant", "Checking the build.")
+        );
+        raw["choices"][0]["message"]["reasoning"] = json!("synthetic private text");
+        assert!(matches!(decode(&request, &raw), Err("openrouter_choice")));
+        assert!(matches!(
+            decode(&request, &response("Checking the build.")),
+            Err("child_result_schema")
+        ));
     }
 
     #[test]
@@ -886,9 +926,13 @@ mod tests {
         let stop = Cancel::default();
         let tool = route.generate(&request, &stop).unwrap();
         assert_eq!(tool.calls()[0].name, "get_test_value");
-        assert_eq!(tool.items().len(), 1);
+        assert_eq!(tool.items().len(), 2);
         assert_eq!(
-            tool.items()[0].value().text_field("type"),
+            tool.items()[0].value().text_field("phase"),
+            Ok("commentary")
+        );
+        assert_eq!(
+            tool.items()[1].value().text_field("type"),
             Ok("function_call")
         );
         assert!(matches!(

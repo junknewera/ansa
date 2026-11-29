@@ -41,8 +41,9 @@ impl Observation {
                 || "Вывода пока нет.".into(),
                 |s| format!("Последний вывод {s} с назад."),
             );
+            let activity = self.sample_text(true);
             format!(
-                "{stage} `{command}`, прошло {} с. {output} Оценки оставшегося времени пока нет.",
+                "{stage} `{command}`, прошло {} с. {output} {activity}. Оценки оставшегося времени пока нет.",
                 self.elapsed_secs
             )
         } else {
@@ -60,19 +61,24 @@ impl Observation {
             || "no output yet".to_owned(),
             |seconds| format!("last output {seconds} s ago"),
         );
-        let activity = match (self.cpu_ticks_delta, self.disk_bytes_delta) {
+        format!("{output} · {}", self.sample_text(false))
+    }
+
+    fn sample_text(&self, russian: bool) -> String {
+        match (self.cpu_ticks_delta, self.disk_bytes_delta) {
+            (None, None) if russian => "Пока нет замера CPU и I/O".into(),
             (None, None) => "CPU/I/O sample unavailable".into(),
+            (Some(0), Some(0)) if russian => "За последний замер CPU и I/O без изменений".into(),
             (Some(0), Some(0)) => "no observed CPU/I/O change".into(),
             (cpu, disk) => [
-                cpu.map(|n| format!("CPU +{n} ticks")),
-                disk.map(|n| format!("I/O +{n} B")),
+                cpu.map(|n| format!("CPU +{n} {}", if russian { "тиков" } else { "ticks" })),
+                disk.map(|n| format!("I/O +{n} {}", if russian { "Б" } else { "B" })),
             ]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join(" · "),
-        };
-        format!("{output} · {activity}")
+        }
     }
 }
 
@@ -131,7 +137,7 @@ pub(crate) fn status_intent(text: &str) -> Option<bool> {
     let mut found = false;
     let mut mixed = false;
     for clause in text
-        .split(['?', '!', ';', '.', '\n'])
+        .split(['?', '!', ';', '.', ',', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -158,9 +164,13 @@ fn status_question(text: &str) -> bool {
             | "какой статус"
             | "что там"
             | "ну что там"
+            | "че там"
+            | "ну че там"
             | "что там еще долго"
             | "еще долго"
             | "долго еще"
+            | "еще долго ждать"
+            | "долго еще ждать"
             | "сколько еще"
             | "сколько осталось"
             | "что происходит"
@@ -170,10 +180,16 @@ fn status_question(text: &str) -> bool {
             | "сборка еще идет"
             | "как там сборка"
             | "как продвигается"
+            | "как продвигается сборка"
+            | "как идет работа"
+            | "что с прогрессом"
+            | "сколько времени осталось"
             | "как идет сборка"
             | "status"
             | "progress"
             | "how is the build going"
+            | "is the build still running"
+            | "is the build making progress"
             | "what is the progress"
             | "status update"
             | "what s the status"
@@ -189,4 +205,16 @@ fn status_question(text: &str) -> bool {
             | "what s happening"
             | "eta"
     )
+}
+
+#[cfg(test)]
+#[test]
+fn status_questions_do_not_consume_additional_instructions() {
+    assert_eq!(status_intent("Ну чё там, долго ещё ждать?"), Some(true));
+    assert_eq!(status_intent("Статус, потом запусти тесты"), Some(false));
+    assert_eq!(
+        status_intent("How is the build going? Check the README."),
+        Some(false)
+    );
+    assert_eq!(status_intent("Расскажи, что там в README"), None);
 }

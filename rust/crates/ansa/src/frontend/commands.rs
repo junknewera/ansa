@@ -75,7 +75,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/skills",
-        description: "Browse skills available in this conversation",
+        description: "Insert a pinned skill in Work, Plan, Orchestrate, or Orchestrate+",
     },
     Command {
         name: "/mcp",
