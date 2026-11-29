@@ -2431,6 +2431,9 @@ def siwc_terminal_exec(screen, root, cwd):
     assert "SHELL_HISTORY_01" not in body(screen)
     mouse(screen, 64, 3, 10)
     until(screen, lambda frame: "3 lines back" in frame, "wheel scrolls three lines")
+    screen.send(b"\x1b[5~" * 2)
+    until(screen, lambda frame: re.search(r"\b[1-9]\d+ lines back\b", frame),
+          "PageUp pins an older position")
     at = len(screen.raw)
     screen.resize(100, 58)
     screen.vt = Terminal(100, 58)
@@ -2446,6 +2449,7 @@ def siwc_terminal_exec(screen, root, cwd):
     screen.send(b"\x1b[6~" * 8)
     until(screen, lambda frame: "SHELL_HISTORY_60" in body(screen) and "wheel to scroll" in frame,
           "PageDown restores the live tail")
+    assert len(re.findall(r"^ *SHELL_HISTORY_\d{2}$", body(screen), re.MULTILINE)) >= 40
     screen.send("a")
     until(screen, lambda _: activity_open(screen), "Shell tabs remain accessible")
     close_activity(screen)
@@ -2509,6 +2513,19 @@ def siwc_terminal_exec(screen, root, cwd):
     assert (cwd / "recovered-prefix").read_text() == "known\n"
     assert (cwd / "recovered-unknown").read_text() == "partial\n"
     assert not (cwd / "recovered-skipped").exists()
+    start = len(records(root))
+    screen.send("TEST_EXEC_CANCEL\r")
+    until(screen, lambda _: (cwd / "cancel-prefix").is_file(), "foreground command started")
+    screen.send(b"\x03")
+    until(screen, lambda frame: "Enter continue" in frame, "cancel offers recovery from the saved outcome")
+    assert any(row["kind"] == "outcome" and row["result"]["effects"].lexeme == "2"
+               for row in records(root)[start:])
+    screen.send("TEST_EXEC_CANCEL_RESUME\r")
+    until(screen, lambda _: any(row["kind"] == "outcome"
+                                and json.loads(row["result"]["output"]).get("output") == "inspection continued\n"
+                                for row in records(root)[start:]), "ordinary message runs a command after cancellation")
+    assert (cwd / "cancel-prefix").read_text() == "once\n"
+    assert not (cwd / "cancel-late").exists()
     local(screen, "/exit")
     return "normal"
 

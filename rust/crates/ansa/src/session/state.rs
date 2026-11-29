@@ -2078,7 +2078,9 @@ impl State {
                         need(
                             event.field("automatic")?.boolean()?
                                 && recovery.is_some()
-                                && recovery == current.automatic_terminal_recovery()
+                                && (recovery == current.automatic_terminal_recovery()
+                                    || pending_followup
+                                        && recovery == current.recoverable_unknown())
                                 && !event.has("tool_budget_version"),
                             "session_terminal_recovery",
                         )?;
