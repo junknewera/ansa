@@ -194,7 +194,8 @@ def trial(adapter, size, count, strategy, encoder):
                      argv=["--frontend-fixture", str(root), "siwc-carbon"])
         screen.vt = Terminal(100, 30)
         try:
-            until(screen, lambda _: ready(screen, "gpt-6.2-sol"), "Work session ready")
+            # Cold VM startup precedes the measured interval.
+            until(screen, lambda _: ready(screen, "gpt-6.2-sol"), "Work session ready", timeout=25)
             start = time.perf_counter()
             screen.send(PROMPT + "\r")
             captures, calls = serve(provider, screen, strategy)
