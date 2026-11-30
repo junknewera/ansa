@@ -640,7 +640,7 @@ def inline_edit(binary, adapter, root, home, cwd, screens):
               'provider failure paused the request')
         assert 'Continue' in paused.vt.line(-1) and 'Ctrl+C' in paused.vt.line(-1)
         paused.send('PAUSED_NOTE Ж\r')
-        until(paused, lambda text: '◷ PAUSED_NOTE Ж' in text and paused.vt.line(-4) == '  ›',
+        until(paused, lambda text: '◷ Queued · PAUSED_NOTE Ж' in text and paused.vt.line(-4) == '  ›',
               'paused follow-up saved in the chat')
         assert sum(row['kind'] == 'accepted' for row in records(failed_root)) == 1
         assert [row['text'] for row in records(failed_root) if row['kind'] == 'queued'] == ['PAUSED_NOTE Ж']
