@@ -1338,7 +1338,9 @@ impl Owner {
                     return Err("archive_unsettled");
                 }
                 let mut seed = self.state.fork_seed()?;
-                seed.refresh_instructions = archive_fork;
+                if archive_fork {
+                    seed.use_current_instructions();
+                }
                 self.emit(EventPayload::ContextSnapshot {
                     command: command.command.clone(),
                     seed,

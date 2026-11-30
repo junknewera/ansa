@@ -82,9 +82,6 @@ pub(super) fn displayed_handoff_question(text: &str) -> Option<String> {
 /// worker, intent, credential, executor or permission to resume the source.
 #[derive(Clone, Debug)]
 pub struct ForkSeed {
-    // This capability is issued only by a read-only main/fork archive. It is
-    // not serialized or inherited by subsequent forks.
-    pub(crate) refresh_instructions: bool,
     source_session: SessionId,
     source_turn: TurnId,
     request: Arc<Request>,
@@ -119,6 +116,9 @@ impl PlanDraft {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForkContext {
+    // This capability is issued only by a read-only main/fork archive. It is
+    // not serialized or inherited by subsequent forks.
+    refresh_instructions: bool,
     completed_starts: Arc<Vec<usize>>,
     budget: Option<ContextBudget>,
     autocompact_percent: u8,
@@ -126,8 +126,7 @@ struct ForkContext {
 }
 impl PartialEq for ForkSeed {
     fn eq(&self, other: &Self) -> bool {
-        self.refresh_instructions == other.refresh_instructions
-            && self.source_session == other.source_session
+        self.source_session == other.source_session
             && self.source_turn == other.source_turn
             && self.request == other.request
             && Arc::ptr_eq(&self.transcript, &other.transcript)
@@ -137,6 +136,13 @@ impl PartialEq for ForkSeed {
 }
 impl Eq for ForkSeed {}
 impl ForkSeed {
+    pub(crate) fn refresh_instructions(&self) -> bool {
+        self.context.refresh_instructions
+    }
+    pub(crate) fn use_current_instructions(&mut self) {
+        Arc::make_mut(&mut self.context).refresh_instructions = true;
+    }
+
     pub fn source_session(&self) -> &SessionId {
         &self.source_session
     }
@@ -148,7 +154,7 @@ impl ForkSeed {
     }
     pub(crate) fn with_current_configuration(mut self, configuration: &Request) -> Result<Self> {
         need(
-            self.refresh_instructions
+            self.context.refresh_instructions
                 && self.request.binding.account == configuration.binding.account
                 && self.request.binding.provider == configuration.binding.provider,
             "session_provider_context",
@@ -158,7 +164,7 @@ impl ForkSeed {
                 .clone()
                 .with_input(self.request.input.clone())?,
         );
-        self.refresh_instructions = false;
+        Arc::make_mut(&mut self.context).refresh_instructions = false;
         let context = Arc::make_mut(&mut self.context);
         context.budget = None;
         context.draft_plan = None;
@@ -906,7 +912,6 @@ impl State {
             })
             .transpose()?;
         Ok(ForkSeed {
-            refresh_instructions: false,
             source_session: self.session.clone(),
             source_turn: self
                 .turn
@@ -916,6 +921,7 @@ impl State {
             transcript: self.transcript.clone(),
             timeline: self.timeline.clone(),
             context: Arc::new(ForkContext {
+                refresh_instructions: false,
                 completed_starts: self.completed_starts.clone(),
                 budget,
                 autocompact_percent: self.autocompact_percent,
@@ -2160,8 +2166,16 @@ impl State {
                                 || result.result.effects() == Effects::KnownResult),
                         "session_outcome_identity",
                     )?;
-                    self.agent_writes.record(intent, &result)?;
-                    if result.dispatched && result.result.execution() == Execution::Succeeded {
+                    if result.dispatched
+                        && result.result.execution() == Execution::Succeeded
+                        && current.receipt.mode.leads()
+                        && matches!(intent.name.as_str(), delegation::START | delegation::STATUS)
+                        && matches!(
+                            DelegationRevision::advertised(&current.next.tools),
+                            Ok(DelegationRevision::V3 | DelegationRevision::V4)
+                        )
+                    {
+                        self.agent_writes.record(intent, &result)?;
                         match (intent.name.as_str(), intent.revision.as_str()) {
                             (delegation::START, "ansa_start_agent_v1") => {
                                 let receipt = Json::parse(result.result.output())?;

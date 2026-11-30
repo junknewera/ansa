@@ -454,7 +454,7 @@ impl Factory {
         crate::tools::artifacts::Store::new(&selected.directory)
     }
     pub fn create(&self, kind: Kind, seed: Option<ForkSeed>) -> Result<Created> {
-        if seed.as_ref().is_some_and(|seed| seed.refresh_instructions) && kind != Kind::Fork {
+        if seed.as_ref().is_some_and(ForkSeed::refresh_instructions) && kind != Kind::Fork {
             return Err("instructions_changed");
         }
         if matches!(kind, Kind::Fork | Kind::Btw | Kind::Agent) && seed.is_none() {
@@ -1298,7 +1298,7 @@ impl Factory {
         restored: Option<Request>,
     ) -> Result<Created> {
         let initial_epoch = agent_epoch(&self.settings)?;
-        let refreshed = if seed.as_ref().is_some_and(|seed| seed.refresh_instructions) {
+        let refreshed = if seed.as_ref().is_some_and(ForkSeed::refresh_instructions) {
             seed.take()
         } else {
             None

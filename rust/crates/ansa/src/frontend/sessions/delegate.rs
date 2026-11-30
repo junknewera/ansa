@@ -105,6 +105,7 @@ impl Factory {
                         });
                         Json::parse(&serde_json::json!({
                         "agent_id": id, "state": view.state, "active": false, "report": report,
+                            "unknown_operation": view.unknown_operation,
                     }).to_string())
                     }),
                     inspect_writer: Arc::new(move |id, origin, stop| {
