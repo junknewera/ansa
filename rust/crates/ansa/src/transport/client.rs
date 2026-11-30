@@ -2,6 +2,7 @@
 use super::{
     frame_probe::{Counted, HeaderBudget, Route, proxy_for},
     http::Head,
+    pool::{self, Channel, Sender},
 };
 use crate::{
     auth::{
@@ -30,10 +31,15 @@ enum StreamAdmission<'a> {
     Strict,
     SiwcResponses(&'a Json),
 }
+// Five minutes without response headers or another frame bounds a dead peer.
+// There is no total generation deadline while the response keeps moving.
+const DEFAULT_IDLE: Duration = Duration::from_secs(300);
 struct RoutePolicy<'a> {
     local_only: bool,
     admission: StreamAdmission<'a>,
     mcp: Option<&'a mut McpExchange>,
+    reuse: Option<pool::Key>,
+    idle: Duration,
 }
 pub(crate) struct McpExchange {
     pub version: Option<String>,
@@ -41,15 +47,48 @@ pub(crate) struct McpExchange {
     pub response_session: Option<String>,
     pub response_id: Option<usize>,
 }
-fn tls() -> Result<rustls::ClientConfig> {
+#[derive(PartialEq, Eq)]
+struct TrustFile(u64, u64, u64, i64, i64, i64, i64);
+struct TrustCache {
+    file: TrustFile,
+    generation: u64,
+    config: rustls::ClientConfig,
+}
+fn tls() -> Result<(rustls::ClientConfig, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    static CACHE: Mutex<Option<TrustCache>> = Mutex::new(None);
     let path = std::env::var_os("SSL_CERT_FILE")
         .or_else(|| std::env::var_os("NIX_SSL_CERT_FILE"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| Path::new("/etc/ssl/certs/ca-certificates.crt").into());
-    let raw = read_ca(&path)?;
-    tls_bytes(&raw)
+    let file = open_ca(&path)?;
+    let m = file.metadata().map_err(|_| "tls_ca_invalid")?;
+    let stamp = TrustFile(
+        m.dev(),
+        m.ino(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    );
+    let mut cache = CACHE.lock().map_err(|_| "tls_configuration")?;
+    if let Some(saved) = cache.as_ref().filter(|saved| saved.file == stamp) {
+        return Ok((saved.config.clone(), saved.generation));
+    }
+    let config = tls_bytes(&read_ca_file(file)?)?;
+    let generation = cache.as_ref().map_or(1, |saved| saved.generation + 1);
+    *cache = Some(TrustCache {
+        file: stamp,
+        generation,
+        config: config.clone(),
+    });
+    Ok((config, generation))
 }
 pub fn read_ca(path: &Path) -> Result<String> {
+    read_ca_file(open_ca(path)?)
+}
+fn open_ca(path: &Path) -> Result<std::fs::File> {
     // System certificate paths may be symlinks. Resolve them, then pin a
     // nonblocking nofollow regular file; FIFO/device substitutions never block.
     let path = path.canonicalize().map_err(|_| "tls_ca_unavailable")?;
@@ -58,6 +97,9 @@ pub fn read_ca(path: &Path) -> Result<String> {
     if !file.metadata().map_err(|_| "tls_ca_invalid")?.is_file() {
         return Err("tls_ca_invalid");
     }
+    Ok(file)
+}
+fn read_ca_file(file: std::fs::File) -> Result<String> {
     use std::io::Read;
     let mut raw = String::new();
     file.take(4 * 1024 * 1024 + 1)
@@ -129,6 +171,65 @@ async fn connect<C: Service<Uri>>(
         }
     }
 }
+async fn acquire_channel(
+    connector: &mut hyper_rustls::HttpsConnector<Route>,
+    uri: &Uri,
+    stop: &Cancel,
+    reuse: Option<pool::Key>,
+    retry_connect: bool,
+    trace_responses: bool,
+    body_limit: usize,
+) -> Result<Channel> {
+    if let Some(mut channel) = pool::checkout(reuse)
+        && channel.ready().await
+    {
+        return Ok(channel);
+    }
+    let stream = connect(connector, uri, stop, retry_connect, trace_responses).await?;
+    let h2 = stream.connected().is_negotiated_h2();
+    let wire = Arc::new(AtomicUsize::new(0));
+    let stream = hyper_util::rt::TokioIo::new(Counted {
+        inner: hyper_util::rt::TokioIo::new(stream),
+        bytes: wire.clone(),
+        limit: if h2 {
+            usize::MAX
+        } else {
+            body_limit + 64 * 1024
+        },
+    });
+    let (sender, driver) = if h2 {
+        let (sender, connection) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .max_header_list_size(64 * 1024)
+                .handshake(stream)
+                .await
+                .map_err(|_| "http_handshake")?;
+        (
+            Sender::Http2(sender),
+            tokio::spawn(async move {
+                let _ = connection.await;
+            }),
+        )
+    } else {
+        let (sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_headers(256)
+            .max_buf_size(64 * 1024)
+            .handshake(stream)
+            .await
+            .map_err(|_| "http_handshake")?;
+        (
+            Sender::Http1(sender),
+            tokio::spawn(async move {
+                let _ = connection.await;
+            }),
+        )
+    };
+    Ok(Channel {
+        sender,
+        driver,
+        wire,
+    })
+}
 fn head(headers: &hyper::HeaderMap, status: u16) -> Result<Head> {
     let mut bytes = 0;
     if headers.len() > 256 {
@@ -181,7 +282,11 @@ fn perform(
         }
     }
     let proxy = proxy_for(&uri, &env)?;
-    let tls = tls()?;
+    let (tls, trust) = tls()?;
+    // Interactive login precedes installation of the single-thread signal
+    // guard. Its temporary transport must leave no background worker behind.
+    let reuse = (uri.host() == Some("api.openai.com"))
+        .then(|| pool::key(request, &uri, trust, proxy.as_ref()));
     perform_route(
         request,
         stop,
@@ -193,6 +298,8 @@ fn perform(
             local_only: false,
             admission,
             mcp: None,
+            reuse,
+            idle: DEFAULT_IDLE,
         },
     )
 }
@@ -225,22 +332,39 @@ fn perform_route(
             local_only: policy.local_only,
             tcp_timeout: (!retry).then_some(Duration::from_secs(1)),
         });
-    let reactor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "http_runtime")?;
+    let generation = request.method == "POST"
+        && policy.mcp.is_none()
+        && matches!(
+            request.url,
+            super::http::RESPONSES_ENDPOINT | crate::openrouter::API
+        );
+    let idle = policy.idle;
+    let mut mcp = policy.mcp;
+    let transient;
+    let reactor = if policy.reuse.is_some() {
+        pool::reactor()?
+    } else {
+        transient = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "http_runtime")?;
+        &transient
+    };
     reactor.block_on(async {
         let deadline = request.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-        let mut driver:Option<tokio::task::JoinHandle<()>>=None;
-        let transfer=async {
-            let trace_responses = matches!(policy.admission, StreamAdmission::SiwcResponses(_));
-            let stream = connect(&mut connector, &uri, stop, retry, trace_responses).await?;
+        let transfer = async {
+          let mut attempt = 0;
+          let mut force_fresh = false;
+          loop {
             stop.check()?;
-            let h2=stream.connected().is_negotiated_h2();let wire=Arc::new(AtomicUsize::new(0));
-            let stream=hyper_util::rt::TokioIo::new(Counted {inner:hyper_util::rt::TokioIo::new(stream),bytes:wire.clone(),limit:if h2 {usize::MAX}else{request.body_limit+64*1024}});
+            let trace_responses = matches!(policy.admission, StreamAdmission::SiwcResponses(_));
+            let reuse = if force_fresh { None } else { policy.reuse };
+            let open = acquire_channel(&mut connector, &uri, stop, reuse, retry, trace_responses, request.body_limit);
+            let mut channel = tokio::time::timeout(idle, open).await.map_err(|_| "http_timeout")??;
+            let h2 = channel.h2();
+            stop.check()?;
             let budget=Arc::new(Mutex::new(HeaderBudget::default()));let (failure,mut failed)=tokio::sync::watch::channel(false);let _failure_lifetime=failure.clone();
             let mut builder=Request::builder().method(request.method).uri(if h2 {uri.to_string()}else{uri.path_and_query().map_or("/",|v|v.as_str()).to_owned()}).header("host",uri.authority().ok_or("url_invalid")?.as_str());
-            let mut mcp = policy.mcp;
             if let Some(mcp) = mcp.as_ref() {
                 builder=builder.header("accept", "application/json, text/event-stream");
                 if let Some(version) = &mcp.version {builder=builder.header("mcp-protocol-version",version);}
@@ -257,21 +381,21 @@ fn perform_route(
                 if guard.observe(head.headers(),true){guard.interim.push(head.status().as_u16());}
                 if guard.failed{let _=failure.send(true);}
             });
-            let mut reply=if h2 {
-                let (mut sender,connection)=hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new()).max_header_list_size(64*1024).handshake(stream).await.map_err(|_|"http_handshake")?;
-                driver=Some(tokio::spawn(async move{let _=connection.await;}));
-                if matches!(policy.admission, StreamAdmission::SiwcResponses(_)) {
-                    crate::benchmark_trace::http_sent();
-                }
-                tokio::select!{reply=sender.send_request(req)=>reply.map_err(|_|"http_transfer")?,_=failed.changed()=>return Err("informational_header_limit")}
-            }else{
-                let (mut sender,connection)=hyper::client::conn::http1::Builder::new().max_headers(256).max_buf_size(64*1024).handshake(stream).await.map_err(|_|"http_handshake")?;
-                driver=Some(tokio::spawn(async move{let _=connection.await;}));
-                if matches!(policy.admission, StreamAdmission::SiwcResponses(_)) {
-                    crate::benchmark_trace::http_sent();
-                }
-                tokio::select!{reply=sender.send_request(req)=>reply.map_err(|_|"http_transfer")?,_=failed.changed()=>return Err("informational_header_limit")}
+            stop.check()?;
+            if generation { stop.request_dispatched(); }
+            if trace_responses { crate::benchmark_trace::http_sent(); }
+            let sent = tokio::select! {
+                reply = tokio::time::timeout(idle, channel.send(req)) => reply.map_err(|_| "http_timeout")?,
+                _ = failed.changed() => return Err("informational_header_limit"),
             };
+            let mut reply = match sent {
+                Err("http_request_not_sent") if reuse.is_some() && retry => {
+                    force_fresh = true;
+                    continue;
+                }
+                result => result?,
+            };
+            if generation { stop.request_sent(); }
             if !budget.lock().map_err(|_|"http_budget")?.observe(reply.headers(),true){return Err("http_header_limit");}
             let head=head(reply.headers(),reply.status().as_u16())?;
             if let Some(mcp) = mcp.as_mut() {
@@ -285,7 +409,8 @@ fn perform_route(
                     mcp.response_session = Some(session.into());
                 }
             }
-            if sink.is_some() {
+            let retry_status = generation && matches!(head.status, 429 | 503);
+            if sink.is_some() && !retry_status {
                 if head.status!=200 {return Err(match head.status {401=>"auth_required",403=>"provider_policy_denied",429=>"provider_usage_limit",_=>"provider_http_failure"});}
                 match policy.admission {
                     StreamAdmission::Strict => super::http::validate_head(&head)?,
@@ -299,11 +424,17 @@ fn perform_route(
                 }))
             });
             let mut bytes=Vec::new();let mut count=0;
-            while let Some(frame)=reply.body_mut().frame().await {
+            while let Some(frame) = tokio::time::timeout(idle, reply.body_mut().frame())
+                .await.map_err(|_| "http_timeout")? {
                 let frame=frame.map_err(|_|"http_transfer")?;
                 if let Some(data)=frame.data_ref() {
+                    if generation && !data.is_empty() { stop.request_event(); }
                     count+=data.len();if count>request.body_limit{return Err("http_body_limit");}
-                    if let Some((id, parser)) = &mut mcp_sse {
+                    if retry_status {
+                        // Provider diagnostics are never passed to the SSE parser, UI or logs.
+                        // Oversize or malformed error bodies cannot authorize another POST.
+                        if count <= 16 * 1024 { bytes.extend_from_slice(data); }
+                    } else if let Some((id, parser)) = &mut mcp_sse {
                         parser.feed(data)?;
                         for event in parser.take() {
                             if event.data.is_empty() { continue; }
@@ -325,9 +456,22 @@ fn perform_route(
                 }
                 if let Some(trailers)=frame.trailers_ref() && (trailers.contains_key(hyper::header::CONTENT_TYPE) || !budget.lock().map_err(|_|"http_budget")?.observe(trailers,false)){return Err("forbidden_trailer");}
             }
-            if !h2 && wire.load(Ordering::Relaxed).saturating_sub(count)>64*1024 {return Err("wire_header_limit");}
+            if !h2 && channel.wire.load(Ordering::Relaxed).saturating_sub(count)>64*1024 {return Err("wire_header_limit");}
             if mcp_sse.is_some() { return Err("mcp_missing_response"); }
-            Ok(HttpReply {head,body:String::from_utf8(bytes).map_err(|_|"http_body_utf8")?})
+            let delay = (retry_status && count <= 16 * 1024)
+                .then(|| super::retry::delay(head.status, reply.headers(), &bytes, attempt))
+                .flatten();
+            pool::checkin(policy.reuse, channel);
+            if let Some(delay) = delay {
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if sink.is_some() && retry_status {
+                return Err(if head.status == 429 { "provider_usage_limit" } else { "provider_http_failure" });
+            }
+            return Ok(HttpReply {head,body:String::from_utf8(bytes).map_err(|_|"http_body_utf8")?});
+          }
         };
         let transfer = async {
             match deadline {
@@ -337,12 +481,11 @@ fn perform_route(
                 None => transfer.await,
             }
         };
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancelled(stop) => Err("auth_cancelled"),
             result = transfer => result,
-        };
-        if let Some(driver)=driver.take(){driver.abort();let _=driver.await;}result
+        }
     })
 }
 /// Opt-in loopback fixture route through the actual CLI bridge. No host trust
@@ -393,6 +536,8 @@ pub fn fixture_stream(
             local_only: true,
             admission: StreamAdmission::Strict,
             mcp: None,
+            reuse: None,
+            idle: DEFAULT_IDLE,
         },
     )
     .map(|_| ())
@@ -420,17 +565,21 @@ pub(crate) fn openrouter_exchange(request: &HttpRequest, stop: &Cancel) -> Resul
     {
         return Err("openrouter_endpoint");
     }
+    let (tls, trust) = tls()?;
+    let reuse = Some(pool::key(request, &uri, trust, None));
     perform_route(
         request,
         stop,
         None,
         uri,
-        tls()?,
+        tls,
         None,
         RoutePolicy {
             local_only: false,
             admission: StreamAdmission::Strict,
             mcp: None,
+            reuse,
+            idle: DEFAULT_IDLE,
         },
     )
 }
@@ -459,7 +608,7 @@ pub(crate) fn mcp_exchange(
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth()
     } else {
-        tls()?
+        tls()?.0
     };
     perform_route(
         request,
@@ -472,6 +621,8 @@ pub(crate) fn mcp_exchange(
             local_only: local,
             admission: StreamAdmission::Strict,
             mcp: Some(fields),
+            reuse: None,
+            idle: DEFAULT_IDLE,
         },
     )
 }

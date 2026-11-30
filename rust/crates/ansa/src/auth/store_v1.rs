@@ -28,10 +28,34 @@ impl Store {
         })
     }
     pub(crate) fn lock(&self, cancel: &super::Cancel) -> Result<Lock> {
+        self.acquire(cancel, Directory::try_lock)
+    }
+    pub(crate) fn shared(&self, cancel: &super::Cancel) -> Result<Lock> {
+        self.acquire(cancel, Directory::try_shared_lock)
+    }
+    pub(crate) fn shared_clean(&self, cancel: &super::Cancel) -> Result<Lock> {
+        let lock = self.shared(cancel)?;
+        if !self
+            .directory
+            .has_pending()
+            .map_err(|_| "auth_pending_permissions")?
+        {
+            return Ok(lock);
+        }
+        drop(lock);
+        let exclusive = self.lock(cancel)?;
+        self.clean()?;
+        Ok(exclusive)
+    }
+    fn acquire(
+        &self,
+        cancel: &super::Cancel,
+        try_lock: fn(&Directory) -> std::io::Result<Lock>,
+    ) -> Result<Lock> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             cancel.check()?;
-            match self.directory.try_lock() {
+            match try_lock(&self.directory) {
                 Ok(lock) => return Ok(lock),
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock

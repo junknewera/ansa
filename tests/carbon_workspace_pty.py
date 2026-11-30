@@ -1419,11 +1419,11 @@ def async_agent_steering(screen, root, cwd):
     until(screen, lambda frame: "not running in this conversation" in frame, "foreign helper ID rejected")
     screen.send(b"\x15")
     local(screen, f"/steer {agent} Read second.txt now.")
-    until(screen, lambda frame: f"Sent to {agent}" in frame, "main chat shows durable enqueue")
+    until(screen, lambda frame: f"Queued for {agent}" in frame, "main chat shows durable enqueue")
     assert [e["text"] for e in child_records() if e["kind"] == "queued"] == [
         "Keep the first file unchanged.", "Read second.txt now."]
     hold.unlink()
-    until(screen, lambda frame: f"Delivered to {agent}" in frame, "main chat shows delivery")
+    until(screen, lambda frame: f"Request sent to {agent}" in frame, "main chat shows delivery")
     until(screen, lambda frame: "LEAD_CONFIRMED_STEERED_RESULT" in frame and completed(root, "ASYNC_AGENT_FIXTURE"),
           "lead receives the same helper's terminal report", timeout=12)
     events = child_records()
@@ -2604,7 +2604,14 @@ def siwc_public_progress(screen, root, cwd, build=True):
         until(screen, lambda _: (cwd / "started").exists() and message in chat()
               and re.search(r"Run sh build.sh.*running", chat()), "commentary and the live build in main chat")
         assert agents_open(screen) and "public summary" in chat()
+        tool_start = time.monotonic()
+        (second / "hold-start").touch()
+        until(screen, lambda _: re.search(r"Run sh build.sh.*running", chat())
+              and time.monotonic() - tool_start >= 2, "long tool before the next request")
         (cwd / "finish").touch()
+        until(screen, lambda _: "0 s this request" in chat(), "new provider request clock resets after tool")
+        until(screen, lambda _: re.search(r"last event [1-9]\d* s", chat()), "silent provider event age")
+        (second / "hold-start").unlink()
     final = answer if build else "Final answer"
     until(screen, lambda _: completed(root, prompt) and final in chat(), "final answer in main chat")
     assert agents_open(screen) and "public summary" in chat()
@@ -3039,6 +3046,50 @@ def active_plan_clarification(screen, root, cwd):
     return "normal"
 
 
+
+def stale_capture_batch(screen, root, cwd):
+    provider = root / "file-benchmark"
+    marker = "independent file result"
+    (cwd / "evidence.txt").write_text(marker)
+
+    def request(index):
+        path = provider / f"request-{index}.json"
+        until(screen, lambda _: path.is_file(), f"model request {index} after stale capture")
+        return json.loads(path.read_text())
+
+    def reply(index, items):
+        tmp = provider / f"reply-{index}.tmp"
+        tmp.write_text(json.dumps(items))
+        tmp.rename(tmp.with_suffix(".json"))
+
+    until(screen, lambda _: ready(screen, "gpt-6.2-sol"), "Work ready")
+    for number, names in enumerate((("terminal_capture", "read_file"), ("read_file", "terminal_capture"))):
+        prompt = "Inspect saved output " + str(number)
+        screen.send(prompt + "\r")
+        index = number * 2
+        initial = request(index)
+        token = re.search(r"instruction_token is ([a-f0-9]{64})\.", initial["instructions"])[1]
+        arguments = {"read_file": {"path": "evidence.txt", "offset": 0, "max_bytes": 1024,
+                                   "instruction_token": token},
+                     "terminal_capture": {"terminal": "stale_pty", "epoch": 1, "after": 0}}
+        items = [{"type": "function_call", "id": f"item_{index}_{n}", "call_id": f"call_{index}_{n}",
+                  "namespace": "omh", "name": name, "arguments": json.dumps(arguments[name]),
+                  "status": "completed"} for n, name in enumerate(names)]
+        reply(index, items)
+        following = request(index + 1)
+        outputs = {entry["call_id"]: json.loads(entry["output"]) for entry in following["input"]
+                   if entry.get("type") == "function_call_output"}
+        assert [outputs[item["call_id"]].get("content") if name == "read_file" else
+                outputs[item["call_id"]].get("error") for name, item in zip(names, items)] == [
+                    marker if name == "read_file" else "terminal_unknown" for name in names]
+        reply(index + 1, [{"type": "message", "id": f"final_{index}", "role": "assistant",
+                           "status": "completed", "content": [{"type": "output_text", "text": "Inspected."}]}])
+        until(screen, lambda _: completed(root, prompt), "both tool results committed in the original turn")
+    assert not any(record["kind"] == "pause" for record in records(root))
+    local(screen, "/exit")
+    return "normal"
+
+
 def main():
     cases = [("input-copy-resize", input_and_copy), ("mouse-copy-resize", mouse_copy),
              ("mouse-selection-scroll", selection_scroll),
@@ -3074,6 +3125,7 @@ def main():
              ("siwc-orchestration-direct", siwc_orchestration_direct),
              ("siwc-direct-edit-check", siwc_direct_edit_check),
              ("siwc-terminal-exec", siwc_terminal_exec),
+             ("siwc-stale-capture-batch", stale_capture_batch),
              ("siwc-terminal-progress", siwc_terminal_progress),
              ("siwc-public-summary", lambda *args: siwc_public_progress(*args, build=False)),
              ("siwc-public-progress", siwc_public_progress),
@@ -3085,7 +3137,7 @@ def main():
              ("siwc-orchestrate-plus-plan-only", siwc_orchestrate_plus_plan_only),
              ("siwc-orchestrate-plus-blocked", siwc_orchestrate_plus_blocked),
              ("siwc-orchestrate-plus-blocked-rejected", lambda *args: siwc_orchestrate_plus_blocked(*args, reject=True))]
-    transport_cases = {"openrouter-orchestration", "siwc-orchestration", "siwc-orchestration-direct", "siwc-direct-edit-check", "siwc-terminal-exec", "siwc-terminal-progress", "siwc-public-progress", "siwc-public-summary", "siwc-shell-colors",
+    transport_cases = {"siwc-stale-capture-batch", "openrouter-orchestration", "siwc-orchestration", "siwc-orchestration-direct", "siwc-direct-edit-check", "siwc-terminal-exec", "siwc-terminal-progress", "siwc-public-progress", "siwc-public-summary", "siwc-shell-colors",
                        *(name for name, _ in cases if name.startswith("siwc-orchestrate-plus"))}
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -3117,6 +3169,8 @@ def main():
                 cwd.chmod(0o700)
                 if name.startswith("siwc-"):
                     seed_siwc(home)
+                if name == "siwc-stale-capture-batch":
+                    (root / "file-benchmark").mkdir()
                 if name == "siwc-direct-edit-check":
                     (root / "direct-edit-check").touch()
                 if name in ("siwc-terminal-exec", "siwc-shell-colors", "siwc-terminal-progress"):

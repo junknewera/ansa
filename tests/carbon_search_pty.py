@@ -72,10 +72,7 @@ def run(adapter):
                    for event in journal if event["kind"] == "outcome"}
         pages = [tool for tool in intents if tool["name"] == "search_files"
                  and tool["arguments"]["query"] == "LINKER_FAILURE_SENTINEL"]
-        assert len(pages) >= 2
-        for previous, following in zip(pages, pages[1:]):
-            page = results[previous["operation"]]
-            assert page["matches"] == [] and page["next_cursor"] == following["arguments"]["cursor"]
+        assert len(pages) == 1 and results[pages[0]["operation"]]["matches"]
         assert results[reads[-1]["operation"]]["content"].encode().startswith(NEEDLE)
         print(f"PASS: Plan found source at {source_offset} and log failure at {tail_offset} using {len(pages)} search pages")
 

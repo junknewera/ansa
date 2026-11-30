@@ -27,7 +27,7 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -299,7 +299,7 @@ impl Tool {
             ),
             Self::Exec => (
                 EXEC,
-                "Run one foreground command in the session's Bash shell and return new output and exit_code. Working directory and shell variables persist.",
+                "Run one foreground command in the session's Bash shell and return new output and exit_code. Working directory and shell variables persist. Pass at most 4096 UTF-8 bytes, or save a longer script in a file and run it.",
                 &[("command", "string")],
             ),
             Self::Resize => (
@@ -409,13 +409,20 @@ pub fn register(registry: &mut Registry, owner: Owner, conversation: &Path) -> R
                     Arguments::parse(tool, args).err().map(|reason| match reason {
                         "terminal_cwd" => "cwd must be a nonempty path up to 1024 bytes, without control characters.",
                         "terminal_launch" => "Check label, argv and the two timeouts. For an interactive shell use a short label, argv [\"bash\"], lifetime_seconds 0 and idle_seconds 0.",
+                        "terminal_exec_command" => "Use a nonempty command of at most 4096 UTF-8 bytes with no carriage return or NUL. Save a longer script in a file and run it.",
                         "terminal_input_encoding" | "terminal_input_limit" => "Use utf8 or base64 encoding and send 1..4096 bytes of data per call.",
                         _ => description,
                     })
                 })),
                 requires_journal: true,
                 invoke: Some(Arc::new(move |invocation, stop| {
-                    invoke(&executor, tool, invocation, stop).unwrap_or_else(rejected)
+                    invoke(&executor, tool, invocation, stop).unwrap_or_else(|code| {
+                        if tool.mutating() {
+                            rejected(code)
+                        } else {
+                            Outcome::failed_known(json!({"error": code}).to_string())
+                        }
+                    })
                 })),
                 recover: tool.mutating().then(|| -> Recovery {
                     Arc::new(move |invocation| recover(&resolver, tool, invocation).map(Some))
@@ -654,7 +661,11 @@ fn invoke(owner: &Owner, tool: Tool, invocation: &Invocation, stop: &Cancel) -> 
             let (intent, bytes) = mutation.intent(&owner, invocation)?;
             let status =
                 owner.execute_if(Writer::Agent, intent.clone(), &bytes, || !stop.cancelled())?;
-            return Ok(receipt(&intent, status));
+            return Ok(receipt_with_startup(
+                &intent,
+                status,
+                owner.backend.startup_failure(&intent.operation),
+            ));
         }
         Arguments::Operation(operation) => {
             json!({"operation":operation,"receipt":owner.operation(&operation).map(status_value),"quarantined":owner.quarantined()})
@@ -823,13 +834,16 @@ fn execute_command(
             let status =
                 host.execute_if(Writer::Agent, create.clone(), &[], || !stop.cancelled())?;
             if status != OperationStatus::Durable(Effect::Applied) {
-                return Ok(receipt(&create, status));
+                return Ok(receipt_with_startup(
+                    &create,
+                    status,
+                    host.backend.startup_failure(&create.operation),
+                ));
             }
             (terminal, 1, true)
         }
     };
     if created {
-        let startup = Instant::now() + Duration::from_secs(3);
         loop {
             if stop.cancelled() {
                 return Ok(Outcome::not_started());
@@ -840,8 +854,7 @@ fn execute_command(
                 .shell_status(&terminal, epoch, None)?;
             match state {
                 shell::State::Ready => break,
-                shell::State::Busy if Instant::now() < startup => stop.wait(poll),
-                shell::State::Busy => return Err("terminal_exec_shell_busy"),
+                shell::State::Busy => stop.wait(poll),
                 _ => return Err("terminal_exec_shell_unavailable"),
             }
         }
@@ -863,16 +876,9 @@ fn execute_command(
         OperationStatus::Durable(Effect::NotStarted) => return Err("terminal_exec_shell_busy"),
         _ => return Ok(unknown_command("terminal_exec_delivery_unknown")),
     }
-    let deadline =
-        Instant::now() + Duration::from_secs(u64::from(super::protocol::MAX_LIFETIME_SECONDS));
-    let start_deadline = Instant::now() + Duration::from_secs(3);
+    // The session shell is created with an unlimited lifetime. Its foreground
+    // command remains cancellable even when waiting for its start notification.
     loop {
-        if Instant::now() >= deadline {
-            if let Ok(mut host) = owner.lock() {
-                host.emergency_stop();
-            }
-            return Ok(unknown_command("terminal_exec_deadline"));
-        }
         let polled = owner
             .lock()
             .map_or(Err("terminal_owner_unavailable"), |mut host| {
@@ -892,15 +898,8 @@ fn execute_command(
                     .to_string(),
                 ));
             }
-            Ok(shell::State::Running { .. }) if !stop.cancelled() => stop.wait(poll),
-            Ok(shell::State::Starting) if !stop.cancelled() => {
-                if Instant::now() >= start_deadline {
-                    if let Ok(mut host) = owner.lock() {
-                        host.emergency_stop();
-                    }
-                    return Ok(unknown_command("terminal_exec_start_unconfirmed"));
-                }
-                stop.wait(poll);
+            Ok(shell::State::Running { .. } | shell::State::Starting) if !stop.cancelled() => {
+                stop.wait(poll)
             }
             state => return Ok(interrupted_command(owner, &terminal, state)),
         }
@@ -963,6 +962,14 @@ fn status_value(status: OperationStatus) -> Value {
 }
 
 fn receipt(intent: &Intent, status: OperationStatus) -> Outcome {
+    receipt_with_startup(intent, status, None)
+}
+
+fn receipt_with_startup(
+    intent: &Intent,
+    status: OperationStatus,
+    startup: Option<&str>,
+) -> Outcome {
     let create = matches!(intent.action, Action::Create { .. });
     let (execution, effects) = match status {
         OperationStatus::Durable(Effect::Applied | Effect::Delivered { .. }) => {
@@ -978,9 +985,17 @@ fn receipt(intent: &Intent, status: OperationStatus) -> Outcome {
     let epoch = if create { 1 } else { intent.epoch };
     let mut output = json!({"operation":intent.operation,"terminal":intent.terminal,"epoch":epoch,"receipt":status_value(status)});
     if create && status == OperationStatus::Durable(Effect::NotStarted) {
-        output["hint"] = json!(
-            "No terminal was opened. Check the executable, working directory and workspace availability. A shell name such as bash is resolved through PATH."
-        );
+        if let Some(code) = startup {
+            output["error"] = json!(code);
+        }
+        output["hint"] = json!(match startup {
+            Some("terminal_procfs_preflight_failed") =>
+                "The worker could not read Linux process ownership from procfs. Use native file tools for this task or run the terminal in an environment with readable process children.",
+            Some(_) =>
+                "The worker failed its Linux startup checks before opening the terminal. Native file tools remain available.",
+            None =>
+                "No terminal was opened. Check the executable, working directory and workspace availability. A shell name such as bash is resolved through PATH.",
+        });
     }
     Outcome::from_bytes(execution, effects, output.to_string().into_bytes())
 }

@@ -119,6 +119,8 @@ pub(crate) struct Owner {
     turn_stop: Cancel,
     storing: Option<PendingStore>,
     provider: Option<Identity>,
+    provider_activity: Option<watch::Receiver<Option<crate::auth::RequestTiming>>>,
+    sent_followups: std::collections::BTreeSet<String>,
     side_reply: Option<CommandId>,
     side_cursor: usize,
     tool: Option<(Identity, ToolTask)>,
@@ -214,6 +216,8 @@ impl Owner {
             turn_stop: Cancel::default(),
             storing: None,
             provider: None,
+            provider_activity: None,
+            sent_followups: Default::default(),
             side_reply: None,
             side_cursor: 0,
             tool: None,
@@ -286,7 +290,9 @@ impl Owner {
             && (unknown.is_some()
                 || self.state.pending_followups().next().is_some()
                 || self.state.turn.as_ref().is_none_or(|turn| {
-                    !turn.has_dispatched_rejection() || turn.rejected_terminal_operation().is_some()
+                    !turn.has_dispatched_rejection()
+                        || turn.rejected_terminal_operation().is_some()
+                        || turn.observed_terminal_error().is_some()
                 }))
             && unknown.is_none_or(|operation| {
                 !self.starting
@@ -340,6 +346,10 @@ impl Owner {
             .as_ref()
             .or_else(|| self.state.turn.as_ref().map(|t| &t.receipt));
         self.emit(EventPayload::FrontendSnapshot(Box::new(Snapshot {
+            provider_activity: self
+                .provider_activity
+                .as_ref()
+                .map(|activity| crate::frontend::protocol_v1::ProviderActivity(activity.clone())),
             timeline_size: self.state.timeline.len(),
             conversation_size: self.state.timeline.conversation_len(),
             generation: self.state.generation.clone(),
@@ -350,7 +360,15 @@ impl Owner {
                 .iter()
                 .rev()
                 .take(32)
-                .map(|message| message.as_ref().clone())
+                .map(|message| {
+                    let mut message = message.as_ref().clone();
+                    if message.state == "included"
+                        && self.sent_followups.contains(&message.command.0)
+                    {
+                        message.state = "delivered".into();
+                    }
+                    message
+                })
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
@@ -418,18 +436,25 @@ impl Owner {
                 .submits
                 .values()
                 .find(|r| r.request == message.target);
+            let live_sent = message.state == "included" && self.sent_followups.contains(&command.0);
             return Some(MessageReceiptInfo {
                 kind: MessageKind::Steer,
                 turn: source
                     .map(|r| r.turn.clone())
                     .unwrap_or_else(|| self.turn()),
                 request: Some(message.target.clone()),
-                state: message.state.clone(),
+                state: if live_sent {
+                    "delivered".into()
+                } else {
+                    message.state.clone()
+                },
                 mode: source.map(|r| r.mode),
                 image_sha256: Vec::new(),
                 text_sha256: crate::protocol::legacy_json_v1::sha256(message.text.as_bytes()),
                 admission_durable: self.options.directory.is_some() && !self.storage_failed,
-                state_durable: self.options.directory.is_some() && !self.storage_failed,
+                state_durable: !live_sent
+                    && self.options.directory.is_some()
+                    && !self.storage_failed,
             });
         }
         if let Some(pending) = self.control_commands.get(&command.0)
@@ -840,6 +865,29 @@ impl Owner {
         self.snapshot(None);
         Ok(())
     }
+    fn observe_provider_send(&mut self) {
+        let confirmed = self.provider_activity.as_mut().is_some_and(|activity| {
+            activity
+                .borrow_and_update()
+                .is_some_and(|timing| timing.sent)
+        });
+        if !confirmed {
+            return;
+        }
+        let target = self.request();
+        let commands: Vec<_> = self
+            .state
+            .followups
+            .iter()
+            .filter(|m| m.state == "included" && Some(&m.target) == target.as_ref())
+            .filter(|m| self.sent_followups.insert(m.command.0.clone()))
+            .map(|m| m.command.clone())
+            .collect();
+        if !commands.is_empty() {
+            self.emit(EventPayload::FollowupDelivered { commands });
+            self.snapshot(None);
+        }
+    }
     fn provider(&mut self, workers: &Workers, task: ProviderTask) -> Result<()> {
         let identity = self.identity()?;
         self.gate.allow(&identity)?;
@@ -861,6 +909,13 @@ impl Owner {
         } else {
             0
         };
+        let stop = if matches!(task, ProviderTask::Generate) {
+            let (stop, activity) = self.turn_stop.observe_request();
+            self.provider_activity = Some(activity);
+            stop
+        } else {
+            self.turn_stop.clone()
+        };
         workers
             .provider
             .as_ref()
@@ -868,7 +923,7 @@ impl Owner {
             .try_send(ProviderJob {
                 identity: identity.clone(),
                 state: self.state.clone(),
-                stop: self.turn_stop.clone(),
+                stop,
                 task,
                 preview_generation,
             })
@@ -1916,6 +1971,13 @@ impl Owner {
                     return Ok(());
                 }
                 fields.push(("rejected_terminal_operation", Json::string(operation)?));
+            } else if let Some(operation) = self
+                .state
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.observed_terminal_error())
+            {
+                fields.push(("observed_terminal_error", Json::string(operation)?));
             }
             if !resume.automatic
                 && self
@@ -1932,12 +1994,23 @@ impl Owner {
         if let Some(code) = self.pending_pause.take()
             && self.phase != "cancelled"
         {
-            return self.record(
-                workers,
-                Kind::Pause,
-                "pause",
-                vec![("diagnostic", Json::string(code)?)],
-            );
+            let mut fields = vec![("diagnostic", Json::string(code)?)];
+            let target = self.request();
+            let sent = self
+                .state
+                .followups
+                .iter()
+                .filter(|message| {
+                    message.state == "included"
+                        && Some(&message.target) == target.as_ref()
+                        && self.sent_followups.contains(&message.command.0)
+                })
+                .map(|message| Json::string(&message.command.0))
+                .collect::<Result<Vec<_>>>()?;
+            if !sent.is_empty() {
+                fields.push(("sent_followups", Json::array(sent)?));
+            }
+            return self.record(workers, Kind::Pause, "pause", fields);
         }
         if !self.shutting_down
             && !self.recovered_pause
@@ -2212,7 +2285,7 @@ impl Owner {
                     .iter()
                     .map(|id| Ok(CommandId(id.text()?.into())))
                     .collect::<Result<Vec<_>>>()?;
-                self.emit(EventPayload::FollowupDelivered { commands });
+                self.emit(EventPayload::FollowupIncluded { commands });
                 self.snapshot(None);
             }
             Kind::AutocompactSelected => {
@@ -2477,6 +2550,8 @@ impl Owner {
                 if self.provider.as_ref() != Some(&identity) {
                     return Ok(());
                 }
+                self.observe_provider_send();
+                self.provider_activity = None;
                 self.provider = None;
                 let side = self.side_reply.take();
                 if !self.can_act() {
@@ -2534,6 +2609,13 @@ impl Owner {
                             }),
                             None,
                         )?;
+                    }
+                    Ok(ProviderValue::ActiveContext { window, summary }) => {
+                        let mut fields = vec![("context_window", number(window)?)];
+                        if let Some(summary) = summary {
+                            fields.push(("summary", summary));
+                        }
+                        self.record(workers, Kind::Compacted, "active_context_reduced", fields)?;
                     }
                     Ok(ProviderValue::Compacted(value)) => {
                         let turn = self.turn();
@@ -2893,7 +2975,10 @@ impl Owner {
                     }
                 }
                 self.queued.clear();
-                if self.can_cancel() {
+                // Closing a client parks a durable pause. Only an explicit
+                // Cancel should consume its Resume action and queued steering.
+                let parked = self.phase == "paused" && self.resuming.is_none();
+                if self.can_cancel() && !parked {
                     self.cancel("shutdown".into());
                 } else {
                     self.gate.cancel();
@@ -2927,6 +3012,7 @@ impl Owner {
                 Child(Option<ChildQuery>),
                 Start(Option<(Identity, Started)>),
                 Complete(Option<Completion>),
+                ProviderActivity,
                 Preview(std::result::Result<(), watch::error::RecvError>),
                 Wake,
             }
@@ -2947,6 +3033,12 @@ impl Owner {
                 value=self.mail.transcript.recv()=>Action::Command(value),
                 value=self.mail.resume.recv()=>Action::Command(value),
                 value=self.mail.submits.recv()=>Action::Command(value),
+                _=async {
+                    match self.provider_activity.as_mut() {
+                        Some(activity) if activity.has_changed().is_ok() => { let _ = activity.changed().await; }
+                        _ => std::future::pending::<()>().await,
+                    }
+                }=>Action::ProviderActivity,
                 value=self.previews.changed()=>Action::Preview(value),
             };
             let result = match action {
@@ -3001,6 +3093,13 @@ impl Owner {
                     let value = if self.request().as_ref() == Some(&target) && !self.storage_failed
                     {
                         AssignmentView::from_state(&self.state).map(|mut view| {
+                            for m in &mut view.followups {
+                                if m.state == "included"
+                                    && self.sent_followups.contains(&m.command.0)
+                                {
+                                    Arc::make_mut(m).state = "delivered".into();
+                                }
+                            }
                             // An actively owned intent is still in flight. Recovery can be required
                             // only after the owner has lost or received an unknown effect.
                             view.unknown_operation = self.recovery.as_ref().map(|op| op.0.clone());
@@ -3023,6 +3122,10 @@ impl Owner {
                     Ok(())
                 }
                 Action::Start(None) => Err("tool_worker_closed"),
+                Action::ProviderActivity => {
+                    self.observe_provider_send();
+                    Ok(())
+                }
                 Action::Complete(Some(value)) => self.completed(workers, value),
                 Action::Complete(None) => Err("runtime_workers_closed"),
                 Action::Preview(Ok(())) => {

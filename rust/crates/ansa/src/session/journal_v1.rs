@@ -22,6 +22,7 @@ pub enum Point {
 }
 pub type Observer = Arc<dyn Fn(Point, &str) -> Result<()> + Send + Sync>;
 pub struct Journal {
+    requests: super::request_delta::RequestHistory,
     files: Files,
     file: Option<File>,
     part: usize,
@@ -37,10 +38,10 @@ pub struct Journal {
 fn name(index: usize) -> String {
     format!("part-{index:020}.log")
 }
-fn record_body(sequence: u64, previous: &str, event: &Json) -> Result<Json> {
+fn record_body(version: usize, sequence: u64, previous: &str, event: &Json) -> Result<Json> {
     Json::object_with_limits(
         vec![
-            ("schema_version", num(1)?),
+            ("schema_version", num(version)?),
             ("sequence", Json::parse(&sequence.to_string())?),
             ("previous", Json::string(previous)?),
             ("event", event.clone()),
@@ -50,7 +51,7 @@ fn record_body(sequence: u64, previous: &str, event: &Json) -> Result<Json> {
 }
 
 pub(crate) fn check_record_frame(event: &Json) -> Result<()> {
-    record_body(u64::MAX, ZERO, event).map(|_| ())
+    record_body(1, u64::MAX, ZERO, event).map(|_| ())
 }
 fn header(index: usize, previous: &str) -> String {
     format!("OMHJ1 {index:020} {previous}\n")
@@ -100,6 +101,7 @@ pub(super) fn inspect_records_read_only(
     let mut previous_part = ZERO.to_owned();
     let mut previous_record = ZERO.to_owned();
     let mut sequence = 0u64;
+    let mut requests = super::request_delta::RequestHistory::default();
     let mut observed = Vec::new();
     for (index, filename) in names.iter().enumerate() {
         check()?;
@@ -167,12 +169,16 @@ pub(super) fn inspect_records_read_only(
             )?;
             sequence = sequence.checked_add(1).ok_or("journal_sequence")?;
             need(
-                envelope.usize_field("schema_version")? == 1
-                    && envelope.field("sequence")?.index()? as u64 == sequence
+                envelope.field("sequence")?.index()? as u64 == sequence
                     && envelope.text_field("previous")? == previous_record,
                 "journal_sequence",
             )?;
-            replay(sequence, &hash, envelope.field("event")?)?;
+            let event = requests.decode(
+                envelope.usize_field("schema_version")?,
+                sequence,
+                envelope.field("event")?,
+            )?;
+            replay(sequence, &hash, &event)?;
             previous_record = hash;
         }
         need(!torn || index + 1 < names.len(), "journal_incomplete")?;
@@ -267,6 +273,7 @@ impl Journal {
         })?;
         let names = files.names().map_err(|_| "journal_parts_limit")?;
         let mut journal = Self {
+            requests: Default::default(),
             files,
             file: None,
             part: 0,
@@ -326,14 +333,18 @@ impl Journal {
                             131072,
                         )?;
                         need(
-                            envelope.usize_field("schema_version")? == 1
-                                && journal.sequence < u64::MAX
+                            journal.sequence < u64::MAX
                                 && envelope.field("sequence")?.index()? as u64
                                     == journal.sequence + 1
                                 && envelope.text_field("previous")? == journal.previous_record,
                             "journal_sequence",
                         )?;
-                        replay(envelope.field("event")?)?;
+                        let event = journal.requests.decode(
+                            envelope.usize_field("schema_version")?,
+                            journal.sequence + 1,
+                            envelope.field("event")?,
+                        )?;
+                        replay(&event)?;
                         journal.previous_record = hash;
                         journal.sequence += 1;
                     }
@@ -424,7 +435,15 @@ impl Journal {
             .sequence
             .checked_add(1)
             .ok_or("journal_sequence_limit")?;
-        let body = record_body(sequence, &self.previous_record, event)?.dump();
+        let delta = self.requests.encode(event)?;
+        let version = if delta.is_some() { 2 } else { 1 };
+        let body = record_body(
+            version,
+            sequence,
+            &self.previous_record,
+            delta.as_ref().unwrap_or(event),
+        )?
+        .dump();
         need(body.len() <= MAX_RECORD, "journal_record_limit")?;
         let length = body.len() as u32;
         let hash = sha256(body.as_bytes());
@@ -445,6 +464,7 @@ impl Journal {
         self.expected_size += (frame.len() + body.len()) as u64;
         self.previous_record = hash;
         self.sequence = sequence;
+        self.requests.remember(sequence, event);
         Ok(())
     }
 }

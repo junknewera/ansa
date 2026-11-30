@@ -368,7 +368,7 @@ impl State {
                 .followups
                 .iter()
                 .filter(|message| {
-                    message.state == "delivered"
+                    matches!(message.state.as_str(), "included" | "delivered")
                         && Some(&message.target) == snapshot.request.as_ref()
                 })
                 .map(|message| &message.command),
@@ -863,7 +863,8 @@ impl State {
                 self.copy.retry(None);
             }
             EventPayload::FollowupQueued { .. } => {}
-            EventPayload::FollowupDelivered { commands } => {
+            EventPayload::FollowupIncluded { commands }
+            | EventPayload::FollowupDelivered { commands } => {
                 self.delivery_event(event.request.as_ref(), commands);
             }
             EventPayload::AutocompactSelected { percent, .. } => {

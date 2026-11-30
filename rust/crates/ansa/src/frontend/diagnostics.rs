@@ -27,6 +27,7 @@ mod tests {
             state: "paused".into(),
             request: Some("request_1".into()),
             worker_busy: false,
+            provider_activity: None,
             completed_tools: 0,
             text: String::new(),
             diagnostic: "http_timeout".into(),

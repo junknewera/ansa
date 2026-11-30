@@ -20,6 +20,23 @@ struct ContentParts {
     text: BTreeMap<PartKey, String>,
 }
 
+#[derive(Default)]
+struct StreamState {
+    response_id: String,
+    created_model: String,
+    terminal: Option<Json>,
+    seq: usize,
+    added: BTreeMap<usize, Json>,
+    done: BTreeMap<usize, Json>,
+    arg_delta: BTreeMap<usize, String>,
+    arg_final: BTreeMap<usize, String>,
+    ids: HashSet<String>,
+    call_ids: HashSet<String>,
+    calls: Vec<FunctionCall>,
+    progress: bool,
+    parts: ContentParts,
+}
+
 struct ValidatedResponse {
     id: String,
     model: String,
@@ -127,12 +144,14 @@ impl AdmittedResponse {
 #[cfg_attr(not(feature = "protocol-test-adapter"), allow(dead_code))]
 pub(crate) struct Reducer {
     request: Request,
-    events: Vec<Event>,
+    state: StreamState,
+    deferred_error: Option<&'static str>,
     poisoned: bool,
     bytes: usize,
     limits: Limits,
     preview: Option<TextPreview>,
     preview_text: String,
+    streaming_part: Option<PartKey>,
     public_summaries: bool,
     siwc: bool,
     on_unknown_event: Option<fn(&str)>,
@@ -147,12 +166,14 @@ impl Reducer {
         };
         Self {
             request,
-            events: Vec::new(),
+            state: StreamState::default(),
+            deferred_error: None,
             poisoned: false,
             bytes: 0,
             limits,
             preview,
             preview_text: String::new(),
+            streaming_part: None,
             public_summaries: false,
             siwc: false,
             on_unknown_event: None,
@@ -173,22 +194,15 @@ impl Reducer {
             self.poisoned = true;
             return Err("response_body_limit");
         };
-        self.events.push(event);
-        if self.preview.is_some() {
-            // Provisional text still belongs to a validated event prefix.
-            // This shares semantic validation with final admission, without
-            // constructing an admission receipt before transport EOF.
-            let mut text = String::new();
-            if let Err(error) = self.validate_events(Some(&mut text)) {
+        if self.deferred_error.is_none()
+            && let Err(code) = self.consume(event)
+        {
+            if self.preview.is_some() {
                 self.poisoned = true;
-                return Err(error);
+                return Err(code);
             }
-            if text.len() > self.preview_text.len() && text.starts_with(&self.preview_text) {
-                self.preview_text = text;
-                if let Some(callback) = &mut self.preview {
-                    callback(&self.preview_text);
-                }
-            }
+            // Non-preview callers finish transport framing before observing semantic rejection.
+            self.deferred_error = Some(code);
         }
         Ok(())
     }
@@ -202,10 +216,11 @@ impl Reducer {
         };
         result
     }
-    fn finish_inner(&self) -> Result<AdmittedResponse, &'static str> {
-        let value = self
-            .validate_events(None)?
-            .ok_or("response_premature_eof")?;
+    fn finish_inner(&mut self) -> Result<AdmittedResponse, &'static str> {
+        if let Some(code) = self.deferred_error {
+            return Err(code);
+        }
+        let value = self.final_value()?;
         if let Some(format) = self.request.final_format() {
             if value.calls.is_empty() {
                 format.validate(&value.items)?;
@@ -225,399 +240,442 @@ impl Reducer {
             context_window: None,
         })
     }
-    fn validate_events(
-        &self,
-        preview: Option<&mut String>,
-    ) -> Result<Option<ValidatedResponse>, &'static str> {
-        if self.events.is_empty() {
-            return Err("response_empty");
+    fn consume(&mut self, event: Event) -> Result<(), &'static str> {
+        let value = Json::parse_with_limits(
+            &event.data,
+            self.limits.event,
+            self.limits.json_depth,
+            self.limits.json_nodes,
+        )?;
+        let ty = value.text_field("type")?;
+        if event.name != "message" && event.name != ty {
+            return Err("sse_event_name");
         };
-        let mut response_id = String::new();
-        let mut created_model = String::new();
-        let mut terminal: Option<Json> = None;
-        let mut seq = 0usize;
-        let mut added: BTreeMap<usize, Json> = BTreeMap::new();
-        let mut done: BTreeMap<usize, Json> = BTreeMap::new();
-        let mut arg_delta: BTreeMap<usize, String> = BTreeMap::new();
-        let mut arg_final: BTreeMap<usize, String> = BTreeMap::new();
-        let mut ids = HashSet::new();
-        let mut calls = Vec::new();
-        let mut progress = false;
-        let mut parts = ContentParts::default();
-        for event in &self.events {
-            let value = Json::parse_with_limits(
-                &event.data,
-                self.limits.event,
-                self.limits.json_depth,
-                self.limits.json_nodes,
-            )?;
-            let ty = value.text_field("type")?;
-            if event.name != "message" && event.name != ty {
-                return Err("sse_event_name");
-            };
-            let current = value.usize_field("sequence_number")?;
-            if current != seq {
-                return Err("sequence_mismatch");
-            };
-            seq += 1;
-            if ty == "error" && terminal.is_none() {
-                return Err("response_stream_error");
-            }
-            if ty != "response.created" && response_id.is_empty() {
-                return Err("response_created_order");
-            }
-            if value.has("response_id")
-                && (response_id.is_empty() || value.text_field("response_id")? != response_id)
+        let current = value.usize_field("sequence_number")?;
+        if current != self.state.seq {
+            return Err("sequence_mismatch");
+        };
+        self.state.seq += 1;
+        if ty == "error" && self.state.terminal.is_none() {
+            return Err("response_stream_error");
+        }
+        if ty != "response.created" && self.state.response_id.is_empty() {
+            return Err("response_created_order");
+        }
+        if value.has("response_id")
+            && (self.state.response_id.is_empty()
+                || value.text_field("response_id")? != self.state.response_id)
+        {
+            return Err("event_response_identity");
+        }
+        if value.has("item_id") {
+            let index = value.usize_field("output_index")?;
+            let prior = self.state.added.get(&index).ok_or("orphan_item_id")?;
+            if prior.text_field("id")? != value.text_field("item_id")?
+                || self.state.done.contains_key(&index)
             {
-                return Err("event_response_identity");
+                return Err("item_event_identity");
             }
-            if value.has("item_id") {
-                let index = value.usize_field("output_index")?;
-                let prior = added.get(&index).ok_or("orphan_item_id")?;
-                if prior.text_field("id")? != value.text_field("item_id")?
-                    || done.contains_key(&index)
+            for field in ["call_id", "name", "namespace"] {
+                if value.has(field)
+                    && (!prior.has(field) || value.field(field)? != prior.field(field)?)
                 {
-                    return Err("item_event_identity");
-                }
-                for field in ["call_id", "name", "namespace"] {
-                    if value.has(field)
-                        && (!prior.has(field) || value.field(field)? != prior.field(field)?)
-                    {
-                        return Err("event_call_identity_conflict");
-                    }
+                    return Err("event_call_identity_conflict");
                 }
             }
-            if terminal.is_some() {
-                return Err("event_after_terminal");
+        }
+        if self.state.terminal.is_some() {
+            return Err("event_after_terminal");
+        }
+        match ty {
+            "response.created" => {
+                if !self.state.response_id.is_empty() || self.state.seq != 1 {
+                    return Err("response_created_order");
+                };
+                let response = value.field("response")?;
+                self.state.response_id = response.text_field("id")?.to_owned();
+                self.state.created_model = response.text_field("model")?.to_owned();
+                if !nonempty(&self.state.response_id)
+                    || self.state.created_model != self.request.binding.returned_model
+                    || response.text_field("status")? != "in_progress"
+                    || !response.field("output")?.elements()?.is_empty()
+                {
+                    return Err("created_binding");
+                }
             }
-            match ty {
-                "response.created" => {
-                    if !response_id.is_empty() || seq != 1 {
-                        return Err("response_created_order");
-                    };
-                    let response = value.field("response")?;
-                    response_id = response.text_field("id")?.to_owned();
-                    created_model = response.text_field("model")?.to_owned();
-                    if !nonempty(&response_id)
-                        || created_model != self.request.binding.returned_model
-                        || response.text_field("status")? != "in_progress"
-                        || !response.field("output")?.elements()?.is_empty()
-                    {
-                        return Err("created_binding");
-                    }
+            "response.in_progress" => {
+                if self.state.progress {
+                    return Err("duplicate_in_progress");
+                };
+                self.state.progress = true;
+                let r = value.field("response")?;
+                if r.text_field("id")? != self.state.response_id
+                    || r.text_field("model")? != self.state.created_model
+                    || r.text_field("status")? != "in_progress"
+                    || !r.field("output")?.elements()?.is_empty()
+                {
+                    return Err("progress_status");
                 }
-                "response.in_progress" => {
-                    if progress {
-                        return Err("duplicate_in_progress");
-                    };
-                    progress = true;
-                    let r = value.field("response")?;
-                    if r.text_field("id")? != response_id
-                        || r.text_field("model")? != created_model
-                        || r.text_field("status")? != "in_progress"
-                        || !r.field("output")?.elements()?.is_empty()
-                    {
-                        return Err("progress_status");
-                    }
+            }
+            "response.output_item.added" => {
+                let i = value.usize_field("output_index")?;
+                if i != self.state.added.len() || i >= self.limits.items {
+                    return Err("item_order_or_limit");
+                };
+                let item = value.field("item")?.clone();
+                validate_item(&self.request, &item, false, &self.limits)?;
+                if item.text_field("type")? == "function_call"
+                    && (!self
+                        .state
+                        .call_ids
+                        .insert(item.text_field("call_id")?.to_owned())
+                        || self
+                            .limits
+                            .calls
+                            .is_some_and(|max| self.state.call_ids.len() > max))
+                {
+                    return Err("duplicate_call_id");
                 }
-                "response.output_item.added" => {
-                    let i = value.usize_field("output_index")?;
-                    if i != added.len() || i >= self.limits.items {
-                        return Err("item_order_or_limit");
-                    };
-                    let item = value.field("item")?.clone();
-                    validate_item(&self.request, &item, false, &self.limits)?;
-                    if added.insert(i, item.clone()).is_some()
-                        || !ids.insert(item.text_field("id")?.to_owned())
-                    {
-                        return Err("duplicate_item");
-                    }
+                if self.state.added.insert(i, item.clone()).is_some()
+                    || !self.state.ids.insert(item.text_field("id")?.to_owned())
+                {
+                    return Err("duplicate_item");
                 }
-                "response.function_call_arguments.delta"
-                | "response.function_call_arguments.done" => {
-                    let i = value.usize_field("output_index")?;
-                    let item_id = value.text_field("item_id")?;
-                    let prior = added.get(&i).ok_or("orphan_argument_target")?;
-                    if prior.text_field("id")? != item_id
-                        || prior.text_field("type")? != "function_call"
-                        || done.contains_key(&i)
-                        || arg_final.contains_key(&i)
-                    {
-                        return Err("argument_target_or_lifecycle");
+            }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let i = value.usize_field("output_index")?;
+                let item_id = value.text_field("item_id")?;
+                let prior = self.state.added.get(&i).ok_or("orphan_argument_target")?;
+                if prior.text_field("id")? != item_id
+                    || prior.text_field("type")? != "function_call"
+                    || self.state.done.contains_key(&i)
+                    || self.state.arg_final.contains_key(&i)
+                {
+                    return Err("argument_target_or_lifecycle");
+                };
+                if ty.ends_with(".delta") {
+                    let delta = value.text_field("delta")?;
+                    let slot = self.state.arg_delta.entry(i).or_default();
+                    if slot.len().saturating_add(delta.len()) > self.limits.arguments {
+                        return Err("arguments_limit");
                     };
-                    if ty.ends_with(".delta") {
-                        let delta = value.text_field("delta")?;
-                        let slot = arg_delta.entry(i).or_default();
-                        if slot.len().saturating_add(delta.len()) > self.limits.arguments {
-                            return Err("arguments_limit");
-                        };
-                        slot.push_str(delta);
-                    } else {
-                        let final_value = value.text_field("arguments")?.to_owned();
-                        if final_value.len() > self.limits.arguments {
-                            return Err("arguments_limit");
-                        };
-                        if arg_delta.get(&i).is_some_and(|d| d != &final_value) {
-                            return Err("arguments_delta_conflict");
+                    slot.push_str(delta);
+                } else {
+                    let final_value = value.text_field("arguments")?.to_owned();
+                    if final_value.len() > self.limits.arguments {
+                        return Err("arguments_limit");
+                    };
+                    if self
+                        .state
+                        .arg_delta
+                        .get(&i)
+                        .is_some_and(|d| d != &final_value)
+                    {
+                        return Err("arguments_delta_conflict");
+                    }
+                    self.state.arg_final.insert(i, final_value);
+                }
+            }
+            "response.output_item.done" => {
+                let i = value.usize_field("output_index")?;
+                let item = value.field("item")?.clone();
+                let prior = self.state.added.get(&i).ok_or("orphan_item_done")?;
+                validate_item(&self.request, &item, true, &self.limits)?;
+                compatible_added(prior, &item)?;
+                if prior.text_field("id")? != item.text_field("id")?
+                    || prior.text_field("type")? != item.text_field("type")?
+                    || self.state.done.insert(i, item.clone()).is_some()
+                {
+                    return Err("item_done_identity");
+                };
+                if item.text_field("type")? == "function_call" {
+                    for k in ["id", "call_id", "name", "namespace"] {
+                        if prior.has(k) != item.has(k)
+                            || prior.has(k) && prior.field(k)? != item.field(k)?
+                        {
+                            return Err("added_metadata_conflict");
                         }
-                        arg_final.insert(i, final_value);
                     }
-                }
-                "response.output_item.done" => {
-                    let i = value.usize_field("output_index")?;
-                    let item = value.field("item")?.clone();
-                    let prior = added.get(&i).ok_or("orphan_item_done")?;
-                    validate_item(&self.request, &item, true, &self.limits)?;
-                    compatible_added(prior, &item)?;
-                    if prior.text_field("id")? != item.text_field("id")?
-                        || prior.text_field("type")? != item.text_field("type")?
-                        || done.insert(i, item.clone()).is_some()
+                    let args = item.text_field("arguments")?;
+                    let initial = prior.text_field("arguments")?;
+                    if (!initial.is_empty() && initial != args)
+                        || self.state.arg_final.get(&i).is_some_and(|a| a != args)
+                        || self.state.arg_delta.get(&i).is_some_and(|a| a != args)
                     {
-                        return Err("item_done_identity");
+                        return Err("arguments_final_conflict");
                     };
-                    if item.text_field("type")? == "function_call" {
-                        for k in ["id", "call_id", "name", "namespace"] {
-                            if prior.has(k) != item.has(k)
-                                || prior.has(k) && prior.field(k)? != item.field(k)?
+                    if !Json::parse_with_limits(
+                        args,
+                        self.limits.arguments,
+                        self.limits.json_depth,
+                        self.limits.json_nodes,
+                    )?
+                    .is_object()
+                    {
+                        return Err("arguments_object");
+                    };
+                    let name = item.text_field("name")?;
+                    self.state.calls.push(FunctionCall {
+                        item_id: item.text_field("id")?.to_owned(),
+                        call_id: item.text_field("call_id")?.to_owned(),
+                        name: name.to_owned(),
+                        arguments: args.to_owned(),
+                        output_index: i,
+                    });
+                    if self
+                        .limits
+                        .calls
+                        .is_some_and(|max| self.state.calls.len() > max)
+                    {
+                        return Err("call_count_limit");
+                    };
+                } else {
+                    let reasoning = item.text_field("type")? == "reasoning";
+                    let fields: &[&str] = if reasoning {
+                        &["summary", "content"]
+                    } else {
+                        &["content"]
+                    };
+                    for &field in fields {
+                        let optional = reasoning && field == "content";
+                        let initial = item_parts(prior, field, optional)?;
+                        let finals = item_parts(&item, field, optional)?;
+                        if initial.is_some_and(|p| !p.is_empty() && Some(p) != finals) {
+                            return Err("added_content_conflict");
+                        }
+                        let range = (i, field, 0)..=(i, field, usize::MAX);
+                        let observed = self.state.parts.added.range(range.clone());
+                        let count = observed.clone().count();
+                        if count != 0 && finals.is_some_and(|p| p.len() != count) {
+                            return Err("content_part_count");
+                        }
+                        for (key, _) in observed {
+                            let closed = self
+                                .state
+                                .parts
+                                .done
+                                .get(key)
+                                .ok_or("content_part_final_conflict")?;
+                            if finals.is_some_and(|p| p.get(key.2) != Some(closed)) {
+                                return Err("content_part_final_conflict");
+                            }
+                        }
+                        if optional {
+                            if self
+                                .state
+                                .parts
+                                .delta
+                                .range(range.clone())
+                                .any(|(key, _)| !self.state.parts.text.contains_key(key))
                             {
-                                return Err("added_metadata_conflict");
+                                return Err("reasoning_text_incomplete");
                             }
-                        }
-                        let args = item.text_field("arguments")?;
-                        let initial = prior.text_field("arguments")?;
-                        if (!initial.is_empty() && initial != args)
-                            || arg_final.get(&i).is_some_and(|a| a != args)
-                            || arg_delta.get(&i).is_some_and(|a| a != args)
-                        {
-                            return Err("arguments_final_conflict");
-                        };
-                        if !Json::parse_with_limits(
-                            args,
-                            self.limits.arguments,
-                            self.limits.json_depth,
-                            self.limits.json_nodes,
-                        )?
-                        .is_object()
-                        {
-                            return Err("arguments_object");
-                        };
-                        let name = item.text_field("name")?;
-                        calls.push(FunctionCall {
-                            item_id: item.text_field("id")?.to_owned(),
-                            call_id: item.text_field("call_id")?.to_owned(),
-                            name: name.to_owned(),
-                            arguments: args.to_owned(),
-                            output_index: i,
-                        });
-                        if self.limits.calls.is_some_and(|max| calls.len() > max) {
-                            return Err("call_count_limit");
-                        };
-                    } else {
-                        let reasoning = item.text_field("type")? == "reasoning";
-                        let fields: &[&str] = if reasoning {
-                            &["summary", "content"]
-                        } else {
-                            &["content"]
-                        };
-                        for &field in fields {
-                            let optional = reasoning && field == "content";
-                            let initial = item_parts(prior, field, optional)?;
-                            let finals = item_parts(&item, field, optional)?;
-                            if initial.is_some_and(|p| !p.is_empty() && Some(p) != finals) {
-                                return Err("added_content_conflict");
-                            }
-                            let range = (i, field, 0)..=(i, field, usize::MAX);
-                            let observed = parts.added.range(range.clone());
-                            let count = observed.clone().count();
-                            if count != 0 && finals.is_some_and(|p| p.len() != count) {
-                                return Err("content_part_count");
-                            }
-                            for (key, _) in observed {
-                                let closed =
-                                    parts.done.get(key).ok_or("content_part_final_conflict")?;
-                                if finals.is_some_and(|p| p.get(key.2) != Some(closed)) {
-                                    return Err("content_part_final_conflict");
-                                }
-                            }
-                            if optional {
-                                if parts
-                                    .delta
-                                    .range(range.clone())
-                                    .any(|(key, _)| !parts.text.contains_key(key))
-                                {
-                                    return Err("reasoning_text_incomplete");
-                                }
-                                if let Some(finals) = finals {
-                                    for (&(_, _, j), text) in parts.text.range(range) {
-                                        if finals
-                                            .get(j)
-                                            .and_then(|part| part.text_field("text").ok())
-                                            != Some(text.as_str())
-                                        {
-                                            return Err("content_part_final_conflict");
-                                        }
+                            if let Some(finals) = finals {
+                                for (&(_, _, j), text) in self.state.parts.text.range(range) {
+                                    if finals.get(j).and_then(|part| part.text_field("text").ok())
+                                        != Some(text.as_str())
+                                    {
+                                        return Err("content_part_final_conflict");
                                     }
                                 }
                             }
                         }
                     }
                 }
-                "response.metadata" => {
-                    if value.text_field("response_id")? != response_id {
-                        return Err("metadata_response_identity");
-                    };
-                    if !value.field("metadata")?.is_object() {
-                        return Err("metadata_shape");
-                    }
+            }
+            "response.metadata" => {
+                if value.text_field("response_id")? != self.state.response_id {
+                    return Err("metadata_response_identity");
+                };
+                if !value.field("metadata")?.is_object() {
+                    return Err("metadata_shape");
                 }
-                "response.content_part.added"
-                | "response.content_part.done"
-                | "response.output_text.delta"
-                | "response.output_text.done"
-                | "response.reasoning_text.delta"
-                | "response.reasoning_text.done"
-                | "response.refusal.delta"
-                | "response.refusal.done"
-                | "response.reasoning_summary_part.added"
-                | "response.reasoning_summary_part.done"
-                | "response.reasoning_summary_text.delta"
-                | "response.reasoning_summary_text.done" => {
-                    let i = value.usize_field("output_index")?;
-                    let prior = added.get(&i).ok_or("orphan_content_event")?;
-                    let summary = ty.starts_with("response.reasoning_summary_");
-                    let raw_text = ty.starts_with("response.reasoning_text.")
-                        || ty.starts_with("response.content_part.")
-                            && value.field("part")?.text_field("type")? == "reasoning_text";
-                    let expected = if summary || raw_text {
-                        "reasoning"
-                    } else {
-                        "message"
-                    };
-                    if prior.text_field("type")? != expected
-                        || prior.text_field("id")? != value.text_field("item_id")?
+            }
+            "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done"
+            | "response.refusal.delta"
+            | "response.refusal.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done" => {
+                let i = value.usize_field("output_index")?;
+                let prior = self.state.added.get(&i).ok_or("orphan_content_event")?;
+                let summary = ty.starts_with("response.reasoning_summary_");
+                let raw_text = ty.starts_with("response.reasoning_text.")
+                    || ty.starts_with("response.content_part.")
+                        && value.field("part")?.text_field("type")? == "reasoning_text";
+                let expected = if summary || raw_text {
+                    "reasoning"
+                } else {
+                    "message"
+                };
+                if prior.text_field("type")? != expected
+                    || prior.text_field("id")? != value.text_field("item_id")?
+                {
+                    return Err("content_item_identity");
+                }
+                let j = value.usize_field(if summary {
+                    "summary_index"
+                } else {
+                    "content_index"
+                })?;
+                if j >= self.limits.items {
+                    return Err("content_part_order");
+                }
+                // A reasoning item can have both summary[0] and content[0].
+                let group = if summary { "summary" } else { "content" };
+                let key = (i, group, j);
+                let is_part = ty.contains("part.");
+                if is_part && ty.ends_with(".added") {
+                    if j != self
+                        .state
+                        .parts
+                        .added
+                        .range((i, group, 0)..=(i, group, usize::MAX))
+                        .count()
+                        || self.state.parts.delta.contains_key(&key)
+                        || self.state.parts.text.contains_key(&key)
                     {
-                        return Err("content_item_identity");
-                    }
-                    let j = value.usize_field(if summary {
-                        "summary_index"
-                    } else {
-                        "content_index"
-                    })?;
-                    if j >= self.limits.items {
                         return Err("content_part_order");
                     }
-                    // A reasoning item can have both summary[0] and content[0].
-                    let group = if summary { "summary" } else { "content" };
-                    let key = (i, group, j);
-                    let is_part = ty.contains("part.");
-                    if is_part && ty.ends_with(".added") {
-                        if j != parts
-                            .added
-                            .range((i, group, 0)..=(i, group, usize::MAX))
-                            .count()
-                            || parts.delta.contains_key(&key)
-                            || parts.text.contains_key(&key)
-                        {
-                            return Err("content_part_order");
-                        }
+                    let p = value.field("part")?.clone();
+                    let kind = p.text_field("type")?;
+                    if (summary && kind != "summary_text")
+                        || !["summary_text", "output_text", "refusal", "reasoning_text"]
+                            .contains(&kind)
+                        || !p
+                            .text_field(if kind == "refusal" { "refusal" } else { "text" })?
+                            .is_empty()
+                        || self.state.parts.added.insert(key, p).is_some()
+                    {
+                        return Err("content_part_added");
+                    }
+                } else {
+                    let kind = match self.state.parts.added.get(&key) {
+                        Some(part) => part.text_field("type")?,
+                        // Reasoning text can stream without optional content-part envelopes.
+                        None if raw_text && !is_part => "reasoning_text",
+                        None => return Err("orphan_content_part"),
+                    };
+                    let field = if kind == "refusal" { "refusal" } else { "text" };
+                    if is_part {
                         let p = value.field("part")?.clone();
-                        let kind = p.text_field("type")?;
-                        if (summary && kind != "summary_text")
-                            || !["summary_text", "output_text", "refusal", "reasoning_text"]
-                                .contains(&kind)
-                            || !p
-                                .text_field(if kind == "refusal" { "refusal" } else { "text" })?
-                                .is_empty()
-                            || parts.added.insert(key, p).is_some()
+                        if p.text_field("type")? != kind
+                            || self
+                                .state
+                                .parts
+                                .text
+                                .get(&key)
+                                .is_none_or(|t| p.text_field(field).ok() != Some(t.as_str()))
+                            || self.state.parts.done.insert(key, p).is_some()
                         {
-                            return Err("content_part_added");
+                            return Err("content_part_final");
                         }
                     } else {
-                        let kind = match parts.added.get(&key) {
-                            Some(part) => part.text_field("type")?,
-                            // Reasoning text can stream without optional content-part envelopes.
-                            None if raw_text && !is_part => "reasoning_text",
-                            None => return Err("orphan_content_part"),
+                        if self.state.parts.text.contains_key(&key) {
+                            return Err("text_after_done");
                         };
-                        let field = if kind == "refusal" { "refusal" } else { "text" };
-                        if is_part {
-                            let p = value.field("part")?.clone();
-                            if p.text_field("type")? != kind
-                                || parts
-                                    .text
-                                    .get(&key)
-                                    .is_none_or(|t| p.text_field(field).ok() != Some(t.as_str()))
-                                || parts.done.insert(key, p).is_some()
-                            {
-                                return Err("content_part_final");
+                        let wanted = if ty.starts_with("response.refusal.") {
+                            "refusal"
+                        } else if raw_text {
+                            "reasoning_text"
+                        } else if summary {
+                            "summary_text"
+                        } else {
+                            "output_text"
+                        };
+                        if kind != wanted {
+                            return Err("text_kind_conflict");
+                        };
+                        if ty.ends_with(".delta") {
+                            let text = value.text_field("delta")?;
+                            let slot = self.state.parts.delta.entry(key).or_default();
+                            if slot.len().saturating_add(text.len()) > self.limits.body {
+                                return Err("text_limit");
+                            };
+                            slot.push_str(text);
+                            // The preceding projection established that this part is the
+                            // visible tail. Its next delta only appends to that prefix.
+                            if self.streaming_part == Some(key) {
+                                if self.preview_text.len().saturating_add(text.len()) > 64 * 1024 {
+                                    self.streaming_part = None;
+                                } else if !text.is_empty() {
+                                    self.preview_text.push_str(text);
+                                    if let Some(callback) = &mut self.preview {
+                                        callback(&self.preview_text);
+                                    }
+                                }
+                                return Ok(());
                             }
                         } else {
-                            if parts.text.contains_key(&key) {
-                                return Err("text_after_done");
+                            let text = value.text_field(field)?.to_owned();
+                            if self.state.parts.delta.get(&key).is_some_and(|d| d != &text) {
+                                return Err("text_delta_conflict");
                             };
-                            let wanted = if ty.starts_with("response.refusal.") {
-                                "refusal"
-                            } else if raw_text {
-                                "reasoning_text"
-                            } else if summary {
-                                "summary_text"
-                            } else {
-                                "output_text"
-                            };
-                            if kind != wanted {
-                                return Err("text_kind_conflict");
-                            };
-                            if ty.ends_with(".delta") {
-                                let text = value.text_field("delta")?;
-                                let slot = parts.delta.entry(key).or_default();
-                                if slot.len().saturating_add(text.len()) > self.limits.body {
-                                    return Err("text_limit");
-                                };
-                                slot.push_str(text)
-                            } else {
-                                let text = value.text_field(field)?.to_owned();
-                                if parts.delta.get(&key).is_some_and(|d| d != &text) {
-                                    return Err("text_delta_conflict");
-                                };
-                                parts.text.insert(key, text);
-                            }
+                            self.state.parts.text.insert(key, text);
                         }
                     }
                 }
-                "response.completed" => terminal = Some(value.field("response")?.clone()),
-                "response.failed" => return Err("response_failed"),
-                "response.incomplete" => {
-                    let details = value
-                        .field("response")
-                        .and_then(|r| r.field("incomplete_details"));
-                    return Err(match details.and_then(|d| d.text_field("reason")) {
-                        Ok("max_output_tokens") => "response_output_token_limit",
-                        Ok("content_filter") => "response_content_filter",
-                        _ => "response_incomplete",
-                    });
+            }
+            "response.completed" => self.state.terminal = Some(value.field("response")?.clone()),
+            "response.failed" => return Err("response_failed"),
+            "response.incomplete" => {
+                let details = value
+                    .field("response")
+                    .and_then(|r| r.field("incomplete_details"));
+                return Err(match details.and_then(|d| d.text_field("reason")) {
+                    Ok("max_output_tokens") => "response_output_token_limit",
+                    Ok("content_filter") => "response_content_filter",
+                    _ => "response_incomplete",
+                });
+            }
+            _ => {
+                if let Some(report) = self.on_unknown_event {
+                    report(ty);
                 }
-                _ => {
-                    if let Some(report) = self.on_unknown_event {
-                        report(ty);
-                    }
-                    return Err("unknown_response_event");
-                }
+                return Err("unknown_response_event");
             }
         }
-        let mut call_ids = HashSet::new();
-        for item in added.values() {
-            if item.text_field("type")? == "function_call"
-                && (!call_ids.insert(item.text_field("call_id")?)
-                    || self.limits.calls.is_some_and(|max| call_ids.len() > max))
-            {
-                return Err("duplicate_call_id");
-            }
-        }
-        if terminal.is_none()
-            && let Some(text) = preview
+        if self.state.terminal.is_none()
+            && let Some(callback) = &mut self.preview
         {
-            parts.public_prefix(&added, &done, self.public_summaries, text)?;
-            return Ok(None);
+            let mut text = String::new();
+            let streaming_part = self.state.parts.public_prefix(
+                &self.state.added,
+                &self.state.done,
+                self.public_summaries,
+                &mut text,
+            )?;
+            self.streaming_part = None;
+            if text.len() >= self.preview_text.len() && text.starts_with(&self.preview_text) {
+                self.streaming_part = streaming_part;
+                if text.len() > self.preview_text.len() {
+                    self.preview_text = text;
+                    callback(&self.preview_text);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn final_value(&mut self) -> Result<ValidatedResponse, &'static str> {
+        let StreamState {
+            seq,
+            response_id,
+            created_model,
+            terminal,
+            added,
+            done,
+            mut calls,
+            ..
+        } = std::mem::take(&mut self.state);
+        if seq == 0 {
+            return Err("response_empty");
         }
         let terminal = terminal.ok_or("response_premature_eof")?;
         if terminal.text_field("id")? != response_id
@@ -697,13 +755,13 @@ impl Reducer {
                 .ok();
             ReportedUsage::new(input, cached, output)
         });
-        Ok(Some(ValidatedResponse {
+        Ok(ValidatedResponse {
             id: response_id,
             model: created_model,
             items,
             calls,
             usage,
-        }))
+        })
     }
 }
 
@@ -716,7 +774,7 @@ impl ContentParts {
         done: &BTreeMap<usize, Json>,
         summaries: bool,
         text: &mut String,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<PartKey>, &'static str> {
         let mut previous_summary = false;
         for (&index, item) in added {
             let complete = done.get(&index);
@@ -771,7 +829,7 @@ impl ContentParts {
                             _ => continue,
                         };
                         if !append(part.text_field(key)?) {
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                 } else {
@@ -783,9 +841,16 @@ impl ContentParts {
                             (field, part.text_field("type")?),
                             ("summary", "summary_text") | ("content", "output_text" | "refusal")
                         ) && let Some(value) = self.text.get(key).or_else(|| self.delta.get(key))
-                            && !append(value)
                         {
-                            return Ok(());
+                            if !append(value) {
+                                return Ok(None);
+                            }
+                            if !value.is_empty()
+                                && !self.done.contains_key(key)
+                                && !self.text.contains_key(key)
+                            {
+                                return Ok(Some(*key));
+                            }
                         }
                         if !self.done.contains_key(key) {
                             break;
@@ -801,7 +866,7 @@ impl ContentParts {
                 break;
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 

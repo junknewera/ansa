@@ -345,8 +345,8 @@ pub(super) fn authorized_in_workspace(
     let lease_auth = auth;
     let generate_lane = lane.clone();
     let generate: Generate = Arc::new(move |request, cancel, preview| {
-        let _permit = generate_lane.enter(foreground, cancel)?;
         let (session, window) = {
+            let _permit = generate_lane.enter(foreground, cancel)?;
             let provider = provider.lock().map_err(|_| "auth_state")?;
             (
                 provider.session().to_owned(),
@@ -403,12 +403,12 @@ pub(super) fn authorized_in_workspace(
                 .check_account(epoch, cancel)
         }),
         tool_guard: Arc::new(move |cancel| {
-            let permit = lane.enter(foreground, cancel)?;
+            let _permit = lane.enter(foreground, cancel)?;
             let session = lease.lock().map_err(|_| "auth_state")?.session().to_owned();
             let owned = lease_auth.hold_execution(&session, cancel)?;
             let stop = owned.cancel().clone();
             Ok(Lease {
-                ownership: Box::new((owned, permit)),
+                ownership: Box::new(owned),
                 stop,
             })
         }),
@@ -757,7 +757,9 @@ pub fn openrouter_carbon_fixture(root: &Path) -> Result<i32> {
                 serde_json::from_str(request.body.expose()).map_err(|_| "fixture_body")?;
             let format = &request["response_format"]["json_schema"];
             if format["name"] != "ansa_native_schema_probe" {
+                stop.request_dispatched();
                 record_fixture_messages(&wire_capture, &request["messages"])?;
+                stop.request_sent();
             }
             let hold = match format["name"].as_str() {
                 Some("ansa_child_result_v1") => Some(&hold_child),
@@ -883,7 +885,9 @@ pub fn siwc_carbon_fixture(root: &Path, session: Option<&str>) -> Result<i32> {
                     {
                         return Err("fixture_request");
                     }
+                    stop.request_dispatched();
                     record_fixture_messages(&wire_capture, &request["input"])?;
+                    stop.request_sent();
                     let input = request["input"].as_array().ok_or("fixture_input")?;
                     let last = input.last().ok_or("fixture_input")?;
                     let text = request.get("text");
@@ -906,6 +910,9 @@ pub fn siwc_carbon_fixture(root: &Path, session: Option<&str>) -> Result<i32> {
                             stop.check()?;
                             let bytes = std::fs::read(reply.join(stage))
                                 .map_err(|_| "fixture_progress_read")?;
+                            if !bytes.is_empty() {
+                                stop.request_event();
+                            }
                             feed(&bytes)?;
                             let hold = reply.join(format!("hold-{stage}"));
                             while hold.exists() {

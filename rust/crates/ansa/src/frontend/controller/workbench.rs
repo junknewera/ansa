@@ -549,9 +549,28 @@ impl Slot {
                         agent: None,
                         status: None,
                         role: "queued_user".into(),
-                        text: message.text.clone(),
+                        text: format!("Queued · {}", message.text),
                     }),
             );
+            if let Some(message) = view.followups.iter().rev().find(|message| {
+                Some(&message.target) == view.request.as_ref()
+                    && matches!(message.state.as_str(), "included" | "delivered")
+            }) {
+                let label = if message.state == "included" {
+                    "Included in request"
+                } else {
+                    "Request sent"
+                };
+                entries.push(Entry {
+                    action: None,
+                    edit: None,
+                    output: None,
+                    agent: None,
+                    status: None,
+                    role: "activity".into(),
+                    text: format!("Clarification · {label}"),
+                });
+            }
             if let Some(preview) = &self.state.preview
                 && !preview.text.is_empty()
                 && preview.state != "committed"
@@ -822,12 +841,18 @@ enum ClarificationDraft {
     Popup(Vec<u8>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentMessageStage {
+    Queued,
+    Included,
+    Sent,
+}
 enum Job {
     AgentMessage {
         owner: String,
         agent: String,
         id: CommandId,
-        queued: bool,
+        stage: AgentMessageStage,
         result: Result<()>,
     },
     McpInfo {
@@ -3341,7 +3366,7 @@ impl Workbench {
                         owner,
                         agent,
                         id,
-                        queued: true,
+                        stage: AgentMessageStage::Queued,
                         result,
                     }
                 });
@@ -4154,7 +4179,7 @@ impl Workbench {
                 owner,
                 agent,
                 id,
-                queued,
+                stage,
                 result,
             } => {
                 if let Some(notice) = self
@@ -4167,26 +4192,39 @@ impl Workbench {
                             .find(|notice| notice.id == id)
                     })
                 {
-                    notice.pending = queued && result.is_ok();
+                    notice.pending = stage != AgentMessageStage::Sent && result.is_ok();
                     notice.stage = match result {
-                        Ok(()) if queued => "Sent to".into(),
-                        Ok(()) => "Delivered to".into(),
-                        Err(code) if !queued && code != "agent_message_undelivered" => {
+                        Ok(()) if stage == AgentMessageStage::Queued => "Queued for".into(),
+                        Ok(()) if stage == AgentMessageStage::Included => {
+                            "Included in request to".into()
+                        }
+                        Ok(()) => "Request sent to".into(),
+                        Err(code)
+                            if stage != AgentMessageStage::Queued
+                                && code != "agent_message_undelivered" =>
+                        {
                             format!("Delivery unconfirmed ({code}) to")
                         }
                         Err(code) => format!("Undelivered ({code}) to"),
                     };
                 }
-                if queued && result.is_ok() {
+                if result.is_ok() && stage != AgentMessageStage::Sent {
+                    let next = if stage == AgentMessageStage::Queued {
+                        AgentMessageStage::Included
+                    } else {
+                        AgentMessageStage::Sent
+                    };
+                    let require_sent = next == AgentMessageStage::Sent;
                     let factory = self.factory.clone();
                     let stop = self.stop.clone();
                     self.jobs.spawn_blocking(move || {
-                        let result = factory.wait_agent_delivery(&owner, &agent, &id, &stop);
+                        let result =
+                            factory.wait_agent_delivery(&owner, &agent, &id, require_sent, &stop);
                         Job::AgentMessage {
                             owner,
                             agent,
                             id,
-                            queued: false,
+                            stage: next,
                             result,
                         }
                     });

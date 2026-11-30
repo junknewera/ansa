@@ -1882,3 +1882,241 @@ fn capabilities_require_explicit_catalog_metadata_and_legacy_effort_is_absent() 
         "proven"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn timeout_keeps_one_tool_receipt_and_distinguishes_included_from_sent() {
+    let timed_out = Arc::new(fixture::Gate::default());
+    let before_send = Arc::new(fixture::Gate::default());
+    let after_send = Arc::new(fixture::Gate::default());
+    let waits = (timed_out.clone(), before_send.clone(), after_send.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let provider: Generate =
+        Arc::new(
+            move |request, stop, _| match observed.fetch_add(1, Ordering::SeqCst) {
+                0 => native::load(&fixture::saved_response(request, None, 1)),
+                1 => {
+                    assert!(!has_user(request, "UNIQUE_STEER"));
+                    waits.0.hold(stop);
+                    Err("http_timeout")
+                }
+                2 => {
+                    assert_eq!(
+                        request
+                            .input
+                            .iter()
+                            .filter(|i| i.text_field("content") == Ok("UNIQUE_STEER"))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        request
+                            .input
+                            .iter()
+                            .filter(|i| i.text_field("type") == Ok("function_call_output"))
+                            .count(),
+                        1
+                    );
+                    waits.1.hold(stop);
+                    stop.request_dispatched();
+                    stop.request_sent();
+                    waits.2.hold(stop);
+                    native::load(&fixture::saved_response(request, Some("Finished"), 0))
+                }
+                _ => panic!("unexpected generation"),
+            },
+        );
+    let executions = Arc::new(AtomicUsize::new(0));
+    let mut runtime = fixture::setup(
+        executions.clone(),
+        None,
+        provider,
+        Limits::default(),
+        Options::default(),
+    )
+    .await;
+    let handle = runtime.handle();
+    let target = fixture::submit(&handle, "s", "Use the tool", "turn").await;
+    timed_out.wait();
+    steer(&handle, "q", &target, "UNIQUE_STEER").await;
+    assert_eq!(
+        fixture::snapshot(&handle, "before_error").await.followups[0].state,
+        "queued"
+    );
+    timed_out.release();
+    fixture::until(
+        &handle,
+        |e| matches!(e,EventPayload::FrontendSnapshot(s) if s.state=="paused" && !s.worker_busy),
+    )
+    .await;
+    fixture::post(
+        &handle,
+        "r",
+        CommandPayload::Resume(target),
+        "turn",
+        PostStatus::Accepted,
+    )
+    .await;
+    before_send.wait();
+    assert_eq!(
+        fixture::snapshot(&handle, "before_send").await.followups[0].state,
+        "included"
+    );
+    before_send.release();
+    after_send.wait();
+    fixture::until(&handle, |e| {
+        matches!(e, EventPayload::FollowupDelivered { .. })
+    })
+    .await;
+    assert_eq!(
+        fixture::snapshot(&handle, "after_send").await.followups[0].state,
+        "delivered"
+    );
+    after_send.release();
+    fixture::until(&handle, |e| matches!(e, EventPayload::Done)).await;
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    fixture::finish(&mut runtime).await;
+}
+
+#[tokio::test]
+async fn long_active_turn_compacts_at_known_results_without_reexecuting_tools() {
+    use ansa::provider::request::Descriptor;
+    use ansa::tools::registry::Definition;
+    let root = fixture::Root::new();
+    let mut registry = Registry::new();
+    let executed = Arc::new(AtomicUsize::new(0));
+    let counter = executed.clone();
+    registry.register(Definition {
+        descriptor: Descriptor {
+            name: "get_test_value".into(), description: "Read a report".into(), revision: "1".into(),
+            schema: Json::parse(r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#).unwrap(),
+        },
+        validator: Arc::new(|_| true),
+        executor: Arc::new(move |_| {
+            counter.fetch_add(1,Ordering::SeqCst);
+            Outcome::succeeded(format!("REPORT_HEAD{}REPORT_TAIL", "report contents ".repeat(1250)))
+        }),
+    }).unwrap();
+    let tools = registry.snapshot();
+    let generated = Arc::new(AtomicUsize::new(0));
+    let calls = generated.clone();
+    let provider: Generate = Arc::new(move |request, _, _| {
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        assert!(has_user(request, "diagnose reports"));
+        if n > 0 {
+            let last = request.input.last().unwrap();
+            assert_eq!(last.text_field("call_id")?, format!("call{}", n - 1));
+            let excerpt = last.text_field("output")?;
+            assert!(excerpt.starts_with("REPORT_HEAD") && excerpt.ends_with("REPORT_TAIL"));
+            assert!(excerpt.contains("omitted"));
+        }
+        if n == 2 {
+            assert!(request.input.iter().any(|item| {
+                item.text_field("content")
+                    .is_ok_and(|t| t.contains("first report checked"))
+            }));
+        }
+        native::load(&fixture::response_with_offset(
+            request,
+            (n == 2).then_some("finished"),
+            usize::from(n < 2),
+            n,
+        ))
+    });
+    let summarized = Arc::new(AtomicUsize::new(0));
+    let summaries = summarized.clone();
+    let options = Options {
+        directory: Some(root.journal()),
+        model_window: Arc::new(|_| Some(4096)),
+        compact: Some(Arc::new(move |request, prefix, _| {
+            use ansa::context::legacy_compact::{CompactedContext, summary_request_at};
+            summaries.fetch_add(1, Ordering::SeqCst);
+            let input = summary_request_at(request, prefix)?;
+            assert!(input.input.iter().any(|item| {
+                item.text_field("output")
+                    .is_ok_and(|text| text.ends_with("REPORT_TAIL"))
+            }));
+            let answer = native::load(&fixture::saved_response(
+                &input,
+                Some("first report checked"),
+                0,
+            ))?;
+            CompactedContext::from_summary_at(request.clone(), &answer, prefix)
+        })),
+        ..Options::default()
+    };
+    let open = || {
+        Runtime::new(
+            "long".into(),
+            fixture::configuration(&tools),
+            tools.clone(),
+            provider.clone(),
+            Limits::default(),
+            options.clone(),
+        )
+        .unwrap()
+    };
+    let mut runtime = open();
+    runtime.ready().await.unwrap();
+    let handle = runtime.handle();
+    fixture::submit(&handle, "submit", "diagnose reports", "turn").await;
+    fixture::until(&handle, |p| matches!(p, EventPayload::Done)).await;
+    fixture::finish(&mut runtime).await;
+    let mut reopened = open();
+    reopened.ready().await.unwrap();
+    let view = fixture::snapshot(&reopened.handle(), "check").await;
+    assert_eq!((view.state.as_str(), view.compactions), ("completed", 2));
+    assert_eq!(executed.load(Ordering::SeqCst), 2);
+    assert_eq!(generated.load(Ordering::SeqCst), 3);
+    assert_eq!(summarized.load(Ordering::SeqCst), 1);
+    fixture::finish(&mut reopened).await;
+}
+
+#[tokio::test]
+async fn closing_a_paused_session_preserves_the_same_request_for_resume() {
+    let root = fixture::Root::new();
+    let executed = Arc::new(AtomicUsize::new(0));
+    let generated = Arc::new(AtomicUsize::new(0));
+    let calls = generated.clone();
+    let provider: Generate = Arc::new(move |request, _, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Err("http_timeout");
+        }
+        fixture::model(request, 1)
+    });
+    let open = || {
+        fixture::setup(
+            executed.clone(),
+            None,
+            provider.clone(),
+            Limits::default(),
+            Options {
+                directory: Some(root.journal()),
+                ..Options::default()
+            },
+        )
+    };
+    let mut runtime = open().await;
+    let handle = runtime.handle();
+    let request = fixture::submit(&handle, "start", "read a report", "turn").await;
+    fixture::until(&handle, |p| matches!(p, EventPayload::RuntimeError { .. })).await;
+    runtime.shutdown().await.unwrap();
+    let mut reopened = open().await;
+    let handle = reopened.handle();
+    let snapshot = fixture::snapshot(&handle, "inspect").await;
+    assert_eq!(snapshot.state, "paused");
+    assert_eq!(snapshot.diagnostic, "http_timeout");
+    assert!(snapshot.resume_available);
+    fixture::post(
+        &handle,
+        "continue",
+        CommandPayload::Resume(request),
+        "turn",
+        PostStatus::Accepted,
+    )
+    .await;
+    fixture::until(&handle, |p| matches!(p, EventPayload::Done)).await;
+    assert_eq!(executed.load(Ordering::SeqCst), 1);
+    fixture::finish(&mut reopened).await;
+}

@@ -265,7 +265,7 @@ pub struct SavedTurn {
     pub receipt: Receipt,
     pub operation_run: String,
     pub next: Request,
-    start_item: usize,
+    pub(super) start_item: usize,
     archived_images: bool,
     pub response: Option<Arc<AdmittedResponse>>,
     pub tools_response: Option<Arc<AdmittedResponse>>,
@@ -496,6 +496,33 @@ impl SavedTurn {
             && self.results.last().is_some_and(|result| {
                 result.dispatched && result.result.effects() == Effects::NotStarted
             })
+    }
+
+    /// Older attached-terminal executors recorded a failed observation as
+    /// NotStarted. Its read-only operation is already complete. Resume can
+    /// retain its actual error and dispatch the remaining calls in the batch.
+    pub(crate) fn observed_terminal_error(&self) -> Option<&str> {
+        if !self.has_dispatched_rejection() || self.intent.is_some() {
+            return None;
+        }
+        let (last, prefix) = self.results.split_last()?;
+        let response = self.tools_response.as_ref()?;
+        let call = response.calls().get(prefix.len())?;
+        let attached = response
+            .request()
+            .tools
+            .descriptors
+            .iter()
+            .any(|tool| tool.name == call.name && tool.revision == "ansa_terminal_attached_v1");
+        (attached
+            && matches!(call.name.as_str(), "terminal_capture" | "terminal_read")
+            && call.call_id == last.result.call_id()
+            && last.result.execution() == Execution::Failed
+            && prefix
+                .iter()
+                .all(|r| r.dispatched && r.result.effects() == Effects::KnownResult)
+            && Json::parse(last.result.output()).is_ok_and(|v| v.text_field("error").is_ok()))
+        .then(|| last.result.operation_id())
     }
 
     pub(crate) fn rejected_terminal_operation(&self) -> Option<&str> {
@@ -1118,7 +1145,7 @@ impl State {
             turn.stage == "cancelled"
                 && self.followups.iter().any(|m| {
                     m.target == turn.receipt.request
-                        && matches!(m.state.as_str(), "delivered" | "side_closed")
+                        && matches!(m.state.as_str(), "included" | "delivered" | "side_closed")
                 })
         }) {
             let closed = self
@@ -1623,7 +1650,7 @@ impl State {
             }
             for message in &mut self.followups {
                 if matches!(message.state.as_str(), "queued" | "answered") {
-                    Arc::make_mut(message).state = "delivered".into();
+                    Arc::make_mut(message).state = "included".into();
                 }
             }
             current.side_replies.clear();
@@ -1928,6 +1955,26 @@ impl State {
         } else {
             let current = self.turn.as_mut().ok_or("session_turn_identity")?;
             match kind {
+                "active_context_reduced" => {
+                    need(!current.paused, "session_context_boundary")?;
+                    let window = event.usize_field("context_window")?;
+                    need(window > 1, "session_context_window")?;
+                    let next =
+                        current.reduce_active_context(window, event.field("summary").ok())?;
+                    let response = current
+                        .tools_response
+                        .take()
+                        .ok_or("session_continuation")?;
+                    current.operation_offset += response.calls().len();
+                    current.previous_results.append(&mut current.results);
+                    current.response = None;
+                    current.rejected_response = None;
+                    current.next = next;
+                    if let Some(usage) = &mut self.context_usage {
+                        usage.budget.tokens = None;
+                    }
+                    self.compactions += 1;
+                }
                 "response" => {
                     need(current.stage == "generating", "session_response_stage")?;
                     let response = load_response(event.field("response")?)?;
@@ -1953,6 +2000,14 @@ impl State {
                         response.request().save()? == expected.save()?,
                         "session_response_request",
                     )?;
+                    // A committed response proves this generation reached the provider.
+                    // This reconstructs delivery for both legacy and current journals.
+                    for message in &mut self.followups {
+                        if message.state == "included" && message.target == current.receipt.request
+                        {
+                            Arc::make_mut(message).state = "delivered".into();
+                        }
+                    }
                     if current.receipt.draft.is_some() && current.receipt.mode == AgentMode::Plan {
                         need(
                             response.orchestration_plan()?.is_read_only(),
@@ -2170,6 +2225,21 @@ impl State {
                     )?;
                     let code = event.text_field("diagnostic")?;
                     need(valid_id(code), "session_diagnostic")?;
+                    if event.has("sent_followups") {
+                        for id in event.field("sent_followups")?.elements()? {
+                            let id = id.text()?;
+                            let message = self
+                                .followups
+                                .iter_mut()
+                                .find(|m| {
+                                    m.command.0 == id
+                                        && m.target == current.receipt.request
+                                        && m.state == "included"
+                                })
+                                .ok_or("session_followup_context")?;
+                            Arc::make_mut(message).state = "delivered".into();
+                        }
+                    }
                     if event.has("agent_write") {
                         let value = event.field("agent_write")?;
                         need(
@@ -2206,6 +2276,27 @@ impl State {
                             && current.resumes.len() < 4096,
                         "session_resume",
                     )?;
+                    if event.has("observed_terminal_error") {
+                        let operation = event.text_field("observed_terminal_error")?;
+                        need(
+                            !event.has("automatic")
+                                && recovery.is_none()
+                                && terminal_recovery.is_none()
+                                && current.observed_terminal_error() == Some(operation),
+                            "session_terminal_observation",
+                        )?;
+                        let saved = current
+                            .results
+                            .last_mut()
+                            .ok_or("session_terminal_observation")?;
+                        saved.result = crate::provider::replay::ToolResult::new(
+                            operation.into(),
+                            saved.result.call_id().into(),
+                            saved.result.output().into(),
+                            Execution::Failed,
+                            Effects::KnownResult,
+                        );
+                    }
                     let automatic = event.has("automatic");
                     if automatic {
                         need(

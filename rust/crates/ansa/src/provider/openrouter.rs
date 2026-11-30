@@ -314,7 +314,7 @@ impl OpenRouter {
             request.effort.as_deref(),
             check,
             request.has_image_input(),
-            stop,
+            &stop.without_request_observer(),
         )?;
         let tokens = request
             .estimated_tokens()

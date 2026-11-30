@@ -173,9 +173,16 @@ impl DirectoryEntries {
 }
 
 pub fn read_directory(path: &Path, follow_link_directories: bool) -> io::Result<DirectoryEntries> {
-    use rustix::fs::{Dir, OFlags};
+    use rustix::fs::OFlags;
     let directory = open_nofollow(path, OFlags::RDONLY | OFlags::DIRECTORY)?;
-    let entries = Dir::new(directory)?;
+    directory_entries(directory, follow_link_directories)
+}
+
+pub fn directory_entries(
+    directory: File,
+    follow_link_directories: bool,
+) -> io::Result<DirectoryEntries> {
+    let entries = rustix::fs::Dir::new(directory)?;
     Ok(DirectoryEntries {
         entries,
         follow_link_directories,

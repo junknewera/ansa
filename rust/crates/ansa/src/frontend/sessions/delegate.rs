@@ -454,14 +454,17 @@ impl Factory {
         parent: &str,
         id: &str,
         command: &CommandId,
+        require_sent: bool,
         stop: &Cancel,
     ) -> Result<()> {
         loop {
             let (view, live) = self.assignment_view(parent, id, stop)?;
             match view.delivery(command) {
                 Some("delivered") => return Ok(()),
+                Some("included") if !require_sent => return Ok(()),
+                Some("included") if !live => return Err("provider_send_unconfirmed"),
                 // Admission may have replied before its journal append reaches the projection.
-                None | Some("queued") if live => stop.wait(Duration::from_millis(100)),
+                None | Some("queued" | "included") if live => stop.wait(Duration::from_millis(100)),
                 _ => return Err("agent_message_undelivered"),
             }
         }

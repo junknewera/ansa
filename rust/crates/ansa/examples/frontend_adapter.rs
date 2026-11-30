@@ -341,6 +341,7 @@ fn events() -> Result<Json> {
         state: "paused".into(),
         request: Some("request".into()),
         worker_busy: false,
+        provider_activity: None,
         completed_tools: 1,
         text: "final".into(),
         diagnostic: "failure".into(),

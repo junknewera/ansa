@@ -90,6 +90,9 @@ impl Pinned {
             epoch
                 .instructions
                 .push_str(&serde_json::Value::Array(index).to_string());
+            if self.directory_skills.has_resources() {
+                epoch.instructions.push_str("\nUse read_skill_resource with the skill name, relative path and byte offset 0 for referenced files. Follow its next_offset to read more.");
+            }
         }
         self.manifest.prompt_policy.bind(epoch)?;
         epoch.id = sha256(epoch.exact_state.dump().as_bytes());
@@ -118,6 +121,14 @@ impl Pinned {
 }
 
 impl crate::tools::skills::Catalog for Pinned {
+    fn has_resources(&self) -> bool {
+        self.directory_skills.has_resources()
+    }
+
+    fn read_resource(&self, name: &str, path: &str, offset: usize) -> Result<serde_json::Value> {
+        self.directory_skills.resource(name, path, offset)
+    }
+
     fn list(&self) -> serde_json::Value {
         let revision = &self.revision;
         if self.directory_skills.is_empty() {
@@ -303,10 +314,8 @@ pub(crate) fn select_with_notice(
     if saved.is_none() && trial.is_none() {
         let discover_and_pin = || -> Result<_> {
             let mut storage = None;
-            let (discovered, warning) = DirectorySkills::discover(
-                &settings.directory,
-                legacy_name,
-                |digest, source, start| {
+            let (discovered, warning) =
+                DirectorySkills::discover(&settings.directory, legacy_name, || {
                     if storage.is_none() {
                         create_private(&catalogs).map_err(|_| "skill_snapshot_publish")?;
                         storage = Some(
@@ -314,9 +323,8 @@ pub(crate) fn select_with_notice(
                         );
                     }
                     let storage = storage.as_ref().ok_or("skill_snapshot_publish")?;
-                    DirectorySkills::pin_body(storage, digest, source, start)
-                },
-            )?;
+                    storage.try_clone().map_err(|_| "skill_snapshot_publish")
+                })?;
             let Some(storage) = storage.filter(|_| !discovered.is_empty()) else {
                 return Ok((None, warning));
             };

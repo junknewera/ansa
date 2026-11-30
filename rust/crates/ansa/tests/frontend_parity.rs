@@ -472,6 +472,7 @@ fn large_valid_snapshot_is_encoded_with_complete_tool_results() {
         state: "completed".into(),
         request: Some("request".into()),
         worker_busy: false,
+        provider_activity: None,
         completed_tools: 12,
         text: "done".into(),
         diagnostic: String::new(),

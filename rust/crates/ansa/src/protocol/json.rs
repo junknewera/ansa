@@ -377,6 +377,14 @@ impl Json {
         Err("json_expected_unsigned_integer")
     }
     pub fn with(&self, key: &str, replacement: Json) -> Result<Self, &'static str> {
+        self.with_limits(key, replacement, Self::FRAME_BYTES)
+    }
+    pub(crate) fn with_limits(
+        &self,
+        key: &str,
+        replacement: Json,
+        max_bytes: usize,
+    ) -> Result<Self, &'static str> {
         let Value::Object(entries) = self.value() else {
             return Err("json_expected_object");
         };
@@ -396,7 +404,28 @@ impl Json {
         if !found {
             out.push((key.to_owned(), replacement));
         }
-        Self::object(out.iter().map(|(k, v)| (k.as_str(), v.clone())).collect())
+        Self::object_with_limits(
+            out.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+            max_bytes,
+        )
+    }
+    /// Journal replay and request fingerprints preserve object member order.
+    pub(crate) fn wire_eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        match (self.value(), other.value()) {
+            (Value::Object(a), Value::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((ak, av), (bk, bv))| ak == bk && av.wire_eq(bv))
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.wire_eq(b))
+            }
+            _ => self == other,
+        }
     }
     pub fn without(&self, key: &str) -> Result<Self, &'static str> {
         let Value::Object(entries) = self.value() else {

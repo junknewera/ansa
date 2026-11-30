@@ -192,6 +192,7 @@ def encode(events):
     for sequence,event in enumerate(events,1):encoded,previous=frame(event,sequence,previous);data+=encoded
     return data
 def decode(parts):
+    prior_request=None
     events=[];previous_part='0'*64;previous_record='0'*64;sequence=0
     for index,(name,data) in enumerate(sorted(parts.items())):
         check(name==f'part-{index:020}.log','part sequence')
@@ -206,8 +207,23 @@ def decode(parts):
             body=data[offset+83:offset+83+length]
             if len(body)<length:break
             checksum=digest(body);check(checksum.encode()==prefix[18:82],'frame checksum')
-            value=protocol.strict_loads(body);check(protocol.structural(value['schema_version'])==protocol.structural(1) and protocol.structural(value['sequence'])==protocol.structural(sequence+1) and value['previous']==previous_record,'record chain')
-            events.append(value['event']);sequence+=1;previous_record=checksum;offset+=83+length
+            value=protocol.strict_loads(body);check(protocol.structural(value['sequence'])==protocol.structural(sequence+1) and value['previous']==previous_record,'record chain')
+            event = value['event']
+            version = value['schema_version'].lexeme
+            check(version in ('1', '2'), 'record schema')
+            container = event if event.get('kind') == 'accepted' else event.get('response') if event.get('kind') == 'response' else None
+            key = 'next' if event.get('kind') == 'accepted' else 'request'
+            if version == '2':
+                check(container is not None and prior_request is not None, 'missing request base')
+                delta = container[key]
+                check(set(delta) == {'base_sequence', 'prefix', 'suffix'} and delta['base_sequence'].lexeme == str(prior_request[0]), 'request base')
+                prefix = int(delta['prefix'].lexeme)
+                base = prior_request[1]
+                check(0 <= prefix <= len(base['input']) and isinstance(delta['suffix'], list), 'request prefix')
+                container[key] = {**base, 'input': base['input'][:prefix] + delta['suffix']}
+            if container is not None and key in container:
+                prior_request = (sequence + 1, container[key])
+            events.append(event);sequence+=1;previous_record=checksum;offset+=83+length
     return events
 
 if __name__=='__main__':

@@ -374,6 +374,14 @@ pub(crate) fn read(
                         "session_resume",
                     )?;
                     need(valid_id(event.text_field("command")?), "session_resume")?;
+                    if event.has("observed_terminal_error") {
+                        results = canonical
+                            .as_ref()
+                            .and_then(|state| state.turn.as_ref())
+                            .ok_or("session_terminal_observation")?
+                            .results
+                            .clone();
+                    }
                     if recovery || event.has("rejected_terminal_operation") {
                         expected = Some(
                             canonical
@@ -498,7 +506,7 @@ pub(crate) fn read(
                     paused = false;
                     summary.status = SummaryStatus::Interrupted;
                 }
-                "tool_batch_rejected" => {
+                "tool_batch_rejected" | "active_context_reduced" => {
                     // The canonical reducer checked the call identity and the empty batch prefix.
                     expected = Some(
                         canonical

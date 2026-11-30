@@ -17,7 +17,7 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "thread", "pipe", "event", "termios", "pty", "net"] }
 libc = "0.2"
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "sync", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
 tower-service = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-segmentation = { version = "1.13", default-features = false }

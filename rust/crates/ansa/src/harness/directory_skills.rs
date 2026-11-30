@@ -1,5 +1,6 @@
 //! Bounded, operator-installed directory skills. Only descriptions go in
 //! provider instructions before selection.
+mod resources;
 use super::{Result, digest_ok};
 use crate::protocol::legacy_json_v1::sha256;
 use ansa_linux::{fs, local};
@@ -36,6 +37,8 @@ struct Skill {
     name: String,
     description: String,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resources: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -113,7 +116,7 @@ impl DirectorySkills {
             serde_json::from_slice(&bytes).map_err(|_| "skill_snapshot_invalid")?;
         let mut skills = Self::default();
         let (saved_scope, profile, entries) = match saved {
-            SavedCatalog::Index(snapshot) if snapshot.version == 2 => {
+            SavedCatalog::Index(snapshot) if matches!(snapshot.version, 2 | 3) => {
                 skills.directory = Some(dir);
                 (snapshot.scope, snapshot.profile, snapshot.skills)
             }
@@ -131,6 +134,7 @@ impl DirectorySkills {
                         name: skill.name,
                         description: skill.description,
                         sha256: digest,
+                        resources: None,
                     });
                 }
                 (snapshot.scope, snapshot.profile, entries)
@@ -153,7 +157,7 @@ impl DirectorySkills {
     ) -> Result<(String, Self)> {
         self.validate()?;
         let index = Snapshot {
-            version: 2,
+            version: if self.has_resources() { 3 } else { 2 },
             scope: scope.to_owned(),
             profile: profile.map(str::to_owned),
             skills: &self.entries,
@@ -299,7 +303,9 @@ fn scan_body(
 
 impl Skill {
     fn valid(&self) -> bool {
-        self.valid_metadata() && digest_ok(&self.sha256)
+        self.valid_metadata()
+            && digest_ok(&self.sha256)
+            && self.resources.as_deref().is_none_or(digest_ok)
     }
 
     fn valid_metadata(&self) -> bool {
@@ -413,6 +419,7 @@ fn parse_header(folder: &str, header: &str) -> Option<Skill> {
         name: name?,
         description: description?,
         sha256: String::new(),
+        resources: None,
     };
     (skill.name == folder && skill.valid_metadata()).then_some(skill)
 }
@@ -421,7 +428,7 @@ impl DirectorySkills {
     pub(super) fn discover(
         directory: &Path,
         excluded: impl Fn(&str) -> bool,
-        mut pin: impl FnMut(&str, &mut BufReader<File>, u64) -> Result<()>,
+        mut storage: impl FnMut() -> Result<File>,
     ) -> Result<(Self, Option<String>)> {
         let config = match fs::private_directory(directory) {
             Ok(dir) => dir,
@@ -501,7 +508,16 @@ impl DirectorySkills {
                     return Err("skill_source_changed");
                 }
                 skill.sha256 = digest;
-                pin(&skill.sha256, &mut source, start)?;
+                let store = storage()?;
+                Self::pin_body(&store, &skill.sha256, &mut source, start)?;
+                skill.resources = resources::pin(&store, &folder, owner)?;
+                let size = serde_json::to_vec(&skill)
+                    .map_err(|_| "skill_snapshot_invalid")?
+                    .len()
+                    + 1;
+                if size > MAX_INDEX - index_size {
+                    return Err("skill_catalog_metadata_limit");
+                }
                 Ok(Some((skill, size)))
             };
             match load() {
@@ -538,6 +554,31 @@ impl DirectorySkills {
             return Err("skill_snapshot_invalid");
         }
         Ok(())
+    }
+
+    pub(super) fn has_resources(&self) -> bool {
+        self.entries.iter().any(|entry| entry.resources.is_some())
+    }
+
+    pub(super) fn resource(
+        &self,
+        name: &str,
+        path: &str,
+        offset: usize,
+    ) -> Result<serde_json::Value> {
+        let index = self
+            .entries
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.resources.as_deref())
+            .ok_or("skill_resource_missing")?;
+        resources::read(
+            self.directory.as_ref().ok_or("skill_resource_missing")?,
+            index,
+            path,
+            offset,
+            &self.verified,
+        )
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = (&str, &str)> {

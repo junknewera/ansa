@@ -119,6 +119,10 @@ pub(crate) struct PreviewUpdate {
 pub(crate) enum ProviderValue {
     Response(Arc<AdmittedResponse>),
     Compacted(Box<CompactedContext>),
+    ActiveContext {
+        window: usize,
+        summary: Option<Json>,
+    },
 }
 pub(crate) enum ToolJob {
     CheckFinal {
@@ -544,7 +548,38 @@ impl Workers {
                                         (provider_options.model_window)(&request)
                                     });
                                     let tokens = if let Some((tokens, window)) = estimate {
-                                        crate::context::require_response_room(tokens, window)?;
+                                        if crate::context::require_response_room(tokens, window)
+                                            .is_err()
+                                        {
+                                            if !matches!(job.task, ProviderTask::Generate)
+                                                || current.tools_response.is_none()
+                                            {
+                                                return Err("model_context_limit");
+                                            }
+                                            let summary = match (
+                                                provider_options.compact.as_ref(),
+                                                current.active_summary_source()?,
+                                            ) {
+                                                (Some(compact), Some((source, prefix))) => {
+                                                    let value = crate::benchmark_trace::generation(
+                                                        &job.state.session.0,
+                                                        "compact",
+                                                        || compact(&source, prefix, &job.stop),
+                                                    )?;
+                                                    if value.request().save()? != source.save()? {
+                                                        return Err("compaction_request_mismatch");
+                                                    }
+                                                    Some(value.native().clone())
+                                                }
+                                                _ => None,
+                                            };
+                                            current
+                                                .reduce_active_context(window, summary.as_ref())?;
+                                            return Ok(ProviderValue::ActiveContext {
+                                                window,
+                                                summary,
+                                            });
+                                        }
                                         tokens
                                     } else {
                                         crate::context::estimate_request_tokens(&request)

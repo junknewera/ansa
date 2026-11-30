@@ -38,6 +38,8 @@ pub fn generate(request: &Request, stop: &Cancel) -> Result<AdmittedResponse> {
     if stop.cancelled() {
         return Err("offline_cancelled");
     }
+    stop.request_dispatched();
+    stop.request_sent();
     #[cfg(feature = "frontend-test-adapter")]
     if let Some(items) = agent_control_fixture::items(request, stop)? {
         let id = sha256(request.save()?.dump().as_bytes());

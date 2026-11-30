@@ -74,8 +74,20 @@ pub struct TranscriptPage {
     pub entries: Vec<crate::session::transcript::Entry>,
     pub query: GetTranscript,
 }
+/// The Carbon display reads the latest event time even while the provider is silent.
+#[derive(Debug, Clone)]
+pub struct ProviderActivity(
+    pub(crate) tokio::sync::watch::Receiver<Option<crate::auth::RequestTiming>>,
+);
+impl PartialEq for ProviderActivity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+impl Eq for ProviderActivity {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
+    pub provider_activity: Option<ProviderActivity>,
     pub timeline_size: usize,
     pub conversation_size: usize,
     pub generation: GenerationSelection,

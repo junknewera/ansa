@@ -204,6 +204,9 @@ pub enum EventPayload {
     FollowupQueued {
         command: CommandId,
     },
+    FollowupIncluded {
+        commands: Vec<CommandId>,
+    },
     FollowupDelivered {
         commands: Vec<CommandId>,
     },

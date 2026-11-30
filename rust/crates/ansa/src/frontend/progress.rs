@@ -254,6 +254,15 @@ impl Progress {
         } else {
             Self::phase(view, preview)
         };
+        if let Some(timing) = view.provider_activity.as_ref().and_then(|a| *a.0.borrow()) {
+            let request = now.saturating_duration_since(timing.dispatched).as_secs();
+            let quiet = now.saturating_duration_since(timing.last_event).as_secs();
+            let turn = self
+                .elapsed()
+                .map(|total| format!(" · turn {total}"))
+                .unwrap_or_default();
+            return format!("{phase} · {request} s this request · last event {quiet} s ago{turn}");
+        }
         self.clock.as_ref().map_or_else(
             || phase.to_owned(),
             |clock| {
@@ -376,6 +385,7 @@ mod tests {
             state: "generating".into(),
             request: Some("request".into()),
             worker_busy: true,
+            provider_activity: None,
             completed_tools: 0,
             text: String::new(),
             diagnostic: String::new(),

@@ -57,8 +57,7 @@ fn registry() -> (Arc<crate::tools::registry::Snapshot>, Arc<AtomicUsize>) {
         .unwrap();
     (registry.snapshot(), count)
 }
-fn h1_peer(listener: TcpListener, case: &str, body: &[u8]) {
-    let (mut socket, _) = listener.accept().unwrap();
+fn consume_request(socket: &mut std::net::TcpStream) {
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -87,6 +86,10 @@ fn h1_peer(listener: TcpListener, case: &str, body: &[u8]) {
         assert!(n > 0);
         bytes.extend_from_slice(&buffer[..n]);
     }
+}
+fn h1_peer(listener: TcpListener, case: &str, body: &[u8]) {
+    let (mut socket, _) = listener.accept().unwrap();
+    consume_request(&mut socket);
     let mime = match case {
         "missing" | "missing-stall" => "",
         "duplicate" => "Content-Type: text/event-stream\r\nContent-Type: text/event-stream\r\n",
@@ -250,6 +253,8 @@ fn exercise(case: &str, h2: bool, siwc: bool) -> (Result<()>, usize, usize) {
                 StreamAdmission::Strict
             },
             mcp: None,
+            reuse: None,
+            idle: DEFAULT_IDLE,
         },
     )
     .and_then(|_| decoder.finish())
@@ -381,6 +386,8 @@ fn strict_headers_and_failed_eof_never_dispatch() {
                 local_only: true,
                 admission: StreamAdmission::SiwcResponses(&value),
                 mcp: None,
+                reuse: None,
+                idle: DEFAULT_IDLE,
             },
         );
         assert_eq!(result.err(), Some(expected));
@@ -437,4 +444,232 @@ fn strict_headers_and_failed_eof_never_dispatch() {
         assert_eq!(result, Ok(()));
         assert_eq!(executors, 1);
     }
+}
+
+fn loopback_generation(
+    uri: &Uri,
+    stop: &Cancel,
+    idle: Duration,
+    mut sink: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let value = Json::parse(r#"{"stream":true,"store":false}"#)?;
+    let req = responses_request(&value, &Secret::new("synthetic".into()));
+    let mut roots = rustls::RootCertStore::empty();
+    if uri.scheme_str() == Some("https") {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                std::fs::read(transport_fixtures().join("transport/tls/ca.der")).unwrap(),
+            ))
+            .unwrap();
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    perform_route(
+        &req,
+        stop,
+        Some(&mut sink),
+        uri.clone(),
+        tls,
+        None,
+        RoutePolicy {
+            local_only: true,
+            admission: StreamAdmission::SiwcResponses(&value),
+            mcp: None,
+            reuse: Some(pool::key(&req, uri, 0, None)),
+            idle,
+        },
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn typed_rejection_retries_on_same_connection_without_feeding_error_to_model() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        for (status, mime, body) in [
+            (
+                "503 Unavailable",
+                "application/json",
+                r#"{"error":{"type":"overloaded_error"}}"#,
+            ),
+            ("200 OK", "text/event-stream", "answer"),
+            ("200 OK", "text/event-stream", "next"),
+        ] {
+            consume_request(&mut socket);
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut body = vec![];
+    for _ in 0..2 {
+        loopback_generation(&uri, &Cancel::default(), Duration::from_secs(2), |data| {
+            body.extend_from_slice(data);
+            Ok(())
+        })
+        .unwrap();
+    }
+    peer.join().unwrap();
+    assert_eq!(body, b"answernext");
+}
+
+#[test]
+fn slow_progress_extends_idle_deadline_but_silent_header_or_body_times_out() {
+    for case in ["progress", "headers", "body"] {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            consume_request(&mut socket);
+            if case != "headers" {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 7\r\n\r\n").unwrap();
+            }
+            if case == "progress" {
+                for _ in 0..7 {
+                    thread::sleep(Duration::from_millis(50));
+                    socket.write_all(b"x").unwrap();
+                }
+            } else {
+                thread::sleep(Duration::from_millis(350));
+            }
+        });
+        let mut received = vec![];
+        let outcome = loopback_generation(
+            &uri,
+            &Cancel::default(),
+            Duration::from_millis(200),
+            |data| {
+                received.extend_from_slice(data);
+                Ok(())
+            },
+        );
+        if case == "progress" {
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(received, b"xxxxxxx");
+        } else {
+            assert_eq!(outcome, Err("http_timeout"));
+            assert!(received.is_empty());
+        }
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn cancel_interrupts_provider_retry_after_without_a_second_post() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let stop = Cancel::default();
+    let peer_stop = stop.clone();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        consume_request(&mut socket);
+        let body = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
+        write!(socket, "HTTP/1.1 429 Slow down\r\nContent-Type: application/json\r\nRetry-After: 30\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        peer_stop.cancel();
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            socket.peek(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+    let elapsed = Instant::now();
+    assert_eq!(
+        loopback_generation(&uri, &stop, Duration::from_secs(2), |_| panic!(
+            "rejected body reached sink"
+        )),
+        Err("auth_cancelled")
+    );
+    assert!(elapsed.elapsed() < Duration::from_secs(3));
+    peer.join().unwrap();
+}
+
+#[test]
+fn idle_connection_key_partitions_trust_origin_bearer_and_proxy_credentials() {
+    let target: Uri = "https://api.openai.com/v1/responses".parse().unwrap();
+    let value = Json::parse("{}").unwrap();
+    let mut request = responses_request(&value, &Secret::new("account-one".into()));
+    let direct = pool::key(&request, &target, 1, None);
+    assert_ne!(direct, pool::key(&request, &target, 2, None));
+    let other: Uri = "https://other.example/v1/responses".parse().unwrap();
+    assert_ne!(direct, pool::key(&request, &other, 1, None));
+    request.bearer = Some(Secret::new("account-two".into()));
+    assert_ne!(direct, pool::key(&request, &target, 1, None));
+    for scheme in ["http", "socks5"] {
+        let proxied = |secret: &str| {
+            let env = BTreeMap::from([(
+                "https_proxy".to_owned(),
+                format!("{scheme}://user:{secret}@127.0.0.1:1234"),
+            )]);
+            let proxy = proxy_for(&target, &env).unwrap().unwrap();
+            pool::key(&request, &target, 1, Some(&proxy))
+        };
+        assert_ne!(proxied("one"), proxied("two"));
+        assert_ne!(proxied("one"), pool::key(&request, &target, 1, None));
+    }
+}
+
+#[test]
+fn two_generations_reuse_one_http2_tls_handshake() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: Uri = format!("https://localhost:{}/", server.local_addr().unwrap().port())
+        .parse()
+        .unwrap();
+    server.set_nonblocking(true).unwrap();
+    let peer = thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(server).unwrap();
+                // This server accepts exactly one TLS connection.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    frame_server::serve_body(
+                        listener,
+                        &transport_fixtures(),
+                        "h2-valid",
+                        Bytes::from_static(b"answer"),
+                    ),
+                )
+                .await;
+            });
+    });
+    let mut bytes = vec![];
+    for _ in 0..2 {
+        loopback_generation(&uri, &Cancel::default(), Duration::from_secs(2), |data| {
+            bytes.extend_from_slice(data);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(bytes, b"answeranswer");
+    let req = responses_request(
+        &Json::parse("{}").unwrap(),
+        &Secret::new("synthetic".into()),
+    );
+    drop(pool::checkout(Some(pool::key(&req, &uri, 0, None))));
+    peer.join().unwrap();
 }
