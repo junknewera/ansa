@@ -277,6 +277,7 @@ pub struct SavedTurn {
     final_agent_write: Option<Json>,
     withheld_operations: BTreeSet<String>,
     side_replies: BTreeMap<String, Arc<Vec<Json>>>,
+    pub(crate) unread_helpers: BTreeSet<String>,
     pub stage: String,
     pub diagnostic: String,
     pub paused: bool,
@@ -613,7 +614,7 @@ impl SavedTurn {
             && self.tools_response.as_ref().is_some_and(|r| {
                 r.calls()
                     .iter()
-                    .any(|call| call.name == crate::tools::delegation::NAME)
+                    .any(|call| matches!(call.name.as_str(), delegation::NAME | delegation::STATUS))
             })
     }
     pub(crate) fn renew_tool_budget_on_resume(&self) -> bool {
@@ -1107,7 +1108,9 @@ impl State {
                     instructions: format!(
                         "{}\nYou lead this task. Answer questions directly. If the user only asks for a plan, give the plan in chat. For implementation requests, explain your plan briefly when useful, then edit and test in this turn. Ask the user when a material choice is unresolved. Use delegate_task for independent work when useful. Its report is evidence for your next decision. Report blockers promptly.{}",
                         self.epoch.instructions,
-                        if matches!(delegate_revision, DelegationRevision::V3) {
+                        if matches!(delegate_revision, DelegationRevision::V4) {
+                            " Use start_agent for independent work. Read updates with agent_status and use steer_agent for in-scope clarifications. Collect the final report and use its evidence in your answer."
+                        } else if matches!(delegate_revision, DelegationRevision::V3) {
                             " Use start_agent for work that can run alongside your own. Read its updates with agent_status and use steer_agent for in-scope clarifications. Collect the final report before concluding; ending the turn stops unfinished helpers."
                         } else {
                             ""
@@ -1854,6 +1857,7 @@ impl State {
                 final_agent_write: None,
                 withheld_operations: BTreeSet::new(),
                 side_replies: BTreeMap::new(),
+                unread_helpers: BTreeSet::new(),
                 stage: stage.into(),
                 diagnostic: String::new(),
                 paused: false,
@@ -2042,6 +2046,33 @@ impl State {
                     current.next = response.request().clone();
                     current.response = Some(response);
                 }
+                "helper_reports" => {
+                    let reports = event.field("reports")?.elements()?;
+                    need(
+                        current.stage == "final"
+                            && current.receipt.mode.leads()
+                            && !reports.is_empty()
+                            && reports.len() == current.unread_helpers.len(),
+                        "session_helper_reports",
+                    )?;
+                    for (report, id) in reports.iter().zip(&current.unread_helpers) {
+                        need(
+                            report.text_field("agent_id")? == id,
+                            "session_helper_reports",
+                        )?;
+                    }
+                    let mut next = current.next.clone();
+                    next.input.push(Json::object(vec![
+                        ("role", Json::string("user")?),
+                        ("content", Json::string(&format!(
+                            "The following are host observations of your outstanding helpers. Use their reports as evidence and complete the original task. Inspect the workspace if a report is incomplete. Do not repeat finished writes.\n{}",
+                            event.field("reports")?.dump()))?),
+                    ])?);
+                    current.next = next.with_input_bounds()?;
+                    current.unread_helpers.clear();
+                    current.response = None;
+                    current.stage = "generating".into();
+                }
                 "tool_batch_rejected" => {
                     let next = current.rejected_batch_request(
                         event.text_field("response_id")?,
@@ -2107,6 +2138,31 @@ impl State {
                         "session_outcome_identity",
                     )?;
                     self.agent_writes.record(intent, &result)?;
+                    if result.dispatched && result.result.execution() == Execution::Succeeded {
+                        match (intent.name.as_str(), intent.revision.as_str()) {
+                            (delegation::START, "ansa_start_agent_v1") => {
+                                let receipt = Json::parse(result.result.output())?;
+                                let id = receipt.text_field("agent_id")?;
+                                need(
+                                    valid_id(id) && receipt.text_field("status")? == "started",
+                                    "delegate_start_receipt",
+                                )?;
+                                current.unread_helpers.insert(id.to_owned());
+                            }
+                            (delegation::STATUS, "ansa_agent_status_v1") => {
+                                let receipt = Json::parse(result.result.output())?;
+                                if receipt.field("active").and_then(Json::boolean) == Ok(false)
+                                    && receipt.text_field("agent_id")?
+                                        == intent.arguments.text_field("agent_id")?
+                                {
+                                    current
+                                        .unread_helpers
+                                        .remove(receipt.text_field("agent_id")?);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     current.results.push(result);
                     current.intent = None;
                 }

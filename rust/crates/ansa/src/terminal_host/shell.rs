@@ -457,6 +457,21 @@ mod tests {
     }
 
     #[test]
+    fn healthy_foreground_command_remains_running_after_thirty_minutes() {
+        let mut shell = Shell::prepare(&mut Command::new("bash"), false).unwrap();
+        shell.ready = true;
+        let operation = Id::try_from("long-build".to_owned()).unwrap();
+        shell.begin(operation.clone(), "make check").unwrap();
+        let run = shell.run.as_mut().unwrap();
+        run.started = true;
+        run.began -= Duration::from_secs(31 * 60);
+        assert!(
+            matches!(shell.state(Some(&operation)), State::Running { observation }
+            if observation.elapsed_secs >= 31 * 60)
+        );
+    }
+
+    #[test]
     fn continuation_prompt_consumes_input_without_releasing_bash() {
         let mut shell = Shell::prepare(&mut Command::new("bash"), false).unwrap();
         shell.raw_input(b"if true; then\r", true);

@@ -50,6 +50,18 @@ impl SavedTurn {
             .start_item
             .checked_add(1)
             .ok_or("session_context_boundary")?;
+        // Acknowledging an unknown outcome permits inspection, never replay.
+        // Preserve the full call and result pair used by repeats_unknown_call.
+        let uncertain: std::collections::BTreeSet<_> = self
+            .previous_results
+            .iter()
+            .filter(|saved| saved.result.effects() == Effects::Unknown)
+            .map(|saved| saved.result.call_id())
+            .collect();
+        let protected_call = |item: &Json| {
+            item.text_field("call_id")
+                .is_ok_and(|id| uncertain.contains(id))
+        };
         let mut next = if let Some(native) = summary {
             let (source, prefix) = self
                 .active_summary_source()?
@@ -68,7 +80,7 @@ impl SavedTurn {
             input.extend(
                 prior[keep..]
                     .iter()
-                    .filter(|item| item.text_field("role") == Ok("user"))
+                    .filter(|item| item.text_field("role") == Ok("user") || protected_call(item))
                     .cloned(),
             );
             input.extend_from_slice(&full.input[prior.len()..]);
@@ -81,36 +93,36 @@ impl SavedTurn {
         // window. Keep native call IDs, mutations and their real outcomes, and
         // prioritize as much of both ends of the original text as fits.
         let capacity = input_capacity(window);
-        if estimate_request_tokens(&next) > capacity {
+        let mut estimate = estimate_request_tokens(&next);
+        if estimate > capacity {
+            let marker = "\n[Middle omitted to fit context. The full tool result is saved in the session journal.]\n";
+            let marker_tokens = crate::context::estimate_text_tokens(marker);
             let mut outputs = Vec::new();
+            let mut fixed_tokens = estimate;
             for (index, item) in next.input.iter().enumerate().skip(keep) {
-                if item.text_field("type") == Ok("function_call_output") {
-                    outputs.push((index, item.text_field("output")?.len()));
+                if item.text_field("type") == Ok("function_call_output") && !protected_call(item) {
+                    let tokens = crate::context::estimate_text_tokens(item.text_field("output")?);
+                    if tokens > marker_tokens {
+                        fixed_tokens = fixed_tokens.saturating_sub(tokens - marker_tokens);
+                        outputs.push((index, tokens));
+                    }
                 }
             }
-            outputs.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
-            let mut estimate = estimate_request_tokens(&next);
-            for (index, _) in outputs {
-                if estimate <= capacity {
+            outputs.sort_by_key(|(_, tokens)| std::cmp::Reverse(*tokens));
+            // Leave space for subsequent results after the expensive reduction.
+            // A fixed user goal or tool schema can itself occupy most of the window.
+            let target = fixed_tokens + capacity.saturating_sub(fixed_tokens) / 2;
+            for (index, old_tokens) in outputs {
+                if estimate <= target && estimate <= capacity {
                     break;
                 }
                 let item = &next.input[index];
                 let output = item.text_field("output")?;
-                let old_tokens = crate::context::estimate_text_tokens(output);
-                let marker = "\n[Middle omitted to fit context. The full tool result is saved in the session journal.]\n";
-                let marker_tokens = crate::context::estimate_text_tokens(marker);
-                if old_tokens <= marker_tokens {
-                    continue;
-                }
                 let remaining = old_tokens
-                    .saturating_sub(estimate.saturating_sub(capacity))
+                    .saturating_sub(estimate.saturating_sub(target))
                     .saturating_sub(marker_tokens + 2);
                 let head = crate::context::token_prefix(output, remaining / 2);
-                let tail_source: String = output[head.len()..].chars().rev().collect();
-                let tail: String = crate::context::token_prefix(&tail_source, remaining / 2)
-                    .chars()
-                    .rev()
-                    .collect();
+                let tail = crate::context::token_suffix(&output[head.len()..], remaining / 2);
                 let excerpt = format!("{head}{marker}{tail}");
                 let reduced = crate::context::estimate_text_tokens(&excerpt);
                 if reduced >= old_tokens {

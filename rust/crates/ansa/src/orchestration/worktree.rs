@@ -9,18 +9,18 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{ErrorKind, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    io::{self, BufRead, ErrorKind, Read, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, symlink},
+    },
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 const GIT_OUTPUT: usize = 2 * 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_FILES: usize = 4096;
-const MAX_BYTES: usize = 128 * 1024 * 1024;
-const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct Worktree {
     path: PathBuf,
@@ -62,6 +62,7 @@ struct InputFile {
     relative: String,
     identity: Option<ReadIdentity>,
     executable: bool,
+    link: Option<PathBuf>,
 }
 
 impl Worktree {
@@ -211,28 +212,9 @@ impl Worktree {
     pub fn freeze(&self, scope: &[String], stop: &Cancel) -> Result<Frozen> {
         let names = file_names(&self.path, &[], stop)?;
         let mut files = Vec::with_capacity(names.len());
-        let mut remaining = MAX_BYTES as u64;
         for relative in &names {
             stop.check()?;
-            let (identity, executable) = if let Some(file) = open_source(&self.path.join(relative))?
-            {
-                let identity = ReadIdentity::capture(&file).map_err(|_| "worktree_file_read")?;
-                if identity.size() > remaining.min(MAX_FILE_BYTES as u64) {
-                    return Err("worktree_copy_limit");
-                }
-                remaining -= identity.size();
-                (
-                    Some(identity),
-                    file.metadata().map_err(|_| "worktree_file_type")?.mode() & 0o111 != 0,
-                )
-            } else {
-                (None, false)
-            };
-            files.push(InputFile {
-                relative: relative.clone(),
-                identity,
-                executable,
-            });
+            files.push(inspect_input(&self.path, relative)?.0);
         }
         let tree = write_snapshot_tree(&self.path, &files, stop)?;
         check_inputs(&self.path, &files, stop)?;
@@ -321,21 +303,6 @@ impl Worktree {
             }
             paths.push(path.to_owned());
         }
-        command(
-            &self.path,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--check",
-                &self.baseline,
-                target,
-                "--",
-            ],
-            None,
-            stop,
-        )
-        .map_err(|_| "candidate_diff_check")?;
         let diff = command(
             &self.path,
             &[
@@ -353,6 +320,44 @@ impl Worktree {
             String::from_utf8(diff).map_err(|_| "worktree_diff_encoding")?,
             paths,
         ))
+    }
+
+    /// A candidate with whitespace errors remains inspectable and repairable.
+    /// Only Git's whitespace status is a finding; a broken invocation is an error.
+    pub(crate) fn whitespace_finding(
+        &self,
+        frozen: &Frozen,
+        stop: &Cancel,
+    ) -> Result<Option<String>> {
+        let (text, status) = git::stream(
+            &self.path,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--check",
+                &self.baseline,
+                frozen.commit(),
+                "--",
+            ],
+            None,
+            GIT_TIMEOUT,
+            stop,
+            |out| {
+                let mut excerpt = Vec::new();
+                // Match the existing command-check output budget.
+                out.take(8192)
+                    .read_to_end(&mut excerpt)
+                    .map_err(|_| "candidate_diff_check")?;
+                io::copy(out, &mut io::sink()).map_err(|_| "candidate_diff_check")?;
+                Ok(String::from_utf8_lossy(&excerpt).into_owned())
+            },
+        )?;
+        match status.code() {
+            Some(0) => Ok(None),
+            Some(2) => Ok(Some(format!("git diff --check: {text}"))),
+            _ => Err("candidate_diff_check"),
+        }
     }
 
     fn check_candidate_parent(&self, commit: &str, stop: &Cancel) -> Result<()> {
@@ -387,6 +392,9 @@ impl Worktree {
     }
 
     pub fn local_branch(&self, frozen: &Frozen, stop: &Cancel) -> Result<()> {
+        if self.whitespace_finding(frozen, stop)?.is_some() {
+            return Err("candidate_diff_check");
+        }
         self.check_candidate_parent(&frozen.commit, stop)?;
         if let Ok(branch) = command(
             &self.path,
@@ -495,94 +503,71 @@ impl Worktree {
         } else {
             local_fs::create_private_leaf(&checkout).map_err(|_| "candidate_view")?;
         }
-        let list = command(
-            &self.path,
-            &["ls-tree", "-r", "-z", &frozen.commit],
-            None,
-            stop,
-        )?;
-        let list = list.strip_suffix(&[0]).ok_or("candidate_tree")?;
         let mut files = Vec::new();
         let mut objects = String::new();
-        for row in list.split(|byte| *byte == 0) {
-            let row = std::str::from_utf8(row).map_err(|_| "candidate_tree")?;
-            let (metadata, filename) = row.split_once('\t').ok_or("candidate_tree")?;
-            let (mode, id) = metadata.split_once(" blob ").ok_or("candidate_tree")?;
-            if !matches!(mode, "100644" | "100755")
-                || !valid_object(id)
-                || !super::plan::valid_path(filename)
-                || files.len() >= MAX_FILES
-            {
-                return Err("candidate_tree");
-            }
-            files.push((filename, id, mode == "100755"));
-            objects.push_str(id);
-            objects.push('\n');
-        }
-        let blobs = input_command(objects.as_bytes(), |input| {
-            match git::run(
-                &self.path,
-                &["cat-file", "--batch"],
-                Some(input),
-                MAX_BYTES + GIT_OUTPUT,
-                GIT_TIMEOUT,
-                stop,
-            )? {
-                GitOutput::Success(data) => Ok(data),
-                _ => Err("candidate_blob_read"),
-            }
-        })?;
-        let mut remaining = blobs.as_slice();
-        let mut expected = BTreeSet::new();
-        for (filename, id, executable) in files {
-            stop.check()?;
-            let next = remaining
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .ok_or("candidate_blob_read")?;
-            let header =
-                std::str::from_utf8(&remaining[..next]).map_err(|_| "candidate_blob_read")?;
-            let size: usize = header
-                .strip_prefix(&format!("{id} blob "))
-                .and_then(|size| size.parse().ok())
-                .ok_or("candidate_blob_read")?;
-            if size > MAX_FILE_BYTES
-                || next + size + 1 >= remaining.len()
-                || remaining[next + size + 1] != b'\n'
-            {
-                return Err("candidate_blob_read");
-            }
-            let target = checkout.join(filename);
-            let content = &remaining[next + 1..next + size + 1];
-            if reopened {
-                let existing = open_source(&target)?.ok_or("candidate_view_changed")?;
-                let metadata = existing.metadata().map_err(|_| "candidate_view")?;
-                if metadata.len() != size as u64 || (metadata.mode() & 0o111 != 0) != executable {
-                    return Err("candidate_view_changed");
+        git_records(
+            &self.path,
+            &["ls-tree", "-r", "-z", &frozen.commit],
+            stop,
+            |row| {
+                let (metadata, filename) = row.split_once('\t').ok_or("candidate_tree")?;
+                let (mode, id) = metadata.split_once(" blob ").ok_or("candidate_tree")?;
+                if !matches!(mode, "100644" | "100755" | "120000")
+                    || !valid_object(id)
+                    || !super::plan::valid_path(filename)
+                {
+                    return Err("candidate_tree");
                 }
-                let mut bytes = Vec::with_capacity(size);
-                existing
-                    .take(size as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| "candidate_view")?;
-                if bytes != content {
-                    return Err("candidate_view_changed");
+                files.push((filename.to_owned(), id.to_owned(), mode.to_owned()));
+                objects.push_str(id);
+                objects.push('\n');
+                Ok(())
+            },
+        )?;
+        let input = local::anonymous_input(objects.as_bytes()).map_err(|_| "worktree_git_input")?;
+        let (mut expected, status) = git::stream(
+            &self.path,
+            &["cat-file", "--batch"],
+            Some(input),
+            GIT_TIMEOUT,
+            stop,
+            |blobs| {
+                let mut expected = BTreeSet::new();
+                let mut header = String::new();
+                for (name, id, mode) in files {
+                    stop.check()?;
+                    header.clear();
+                    blobs
+                        .read_line(&mut header)
+                        .map_err(|_| "candidate_blob_read")?;
+                    let size = header
+                        .strip_prefix(&format!("{id} blob "))
+                        .and_then(|size| size.strip_suffix('\n'))
+                        .and_then(|size| size.parse::<u64>().ok())
+                        .ok_or("candidate_blob_read")?;
+                    verify_or_create_blob(&checkout, &name, &mode, size, blobs, reopened, stop)?;
+                    let mut delimiter = [0u8];
+                    blobs
+                        .read_exact(&mut delimiter)
+                        .map_err(|_| "candidate_blob_read")?;
+                    if delimiter[0] != b'\n' {
+                        return Err("candidate_blob_read");
+                    }
+                    if reopened {
+                        expected.insert(name);
+                    }
                 }
-                expected.insert(filename.to_owned());
-            } else {
-                fs::create_dir_all(target.parent().ok_or("candidate_tree")?)
-                    .map_err(|_| "candidate_view")?;
-                File::options()
-                    .write(true)
-                    .create_new(true)
-                    .mode(if executable { 0o700 } else { 0o600 })
-                    .open(&target)
-                    .and_then(|mut file| file.write_all(content).and_then(|()| file.sync_all()))
-                    .map_err(|_| "candidate_view")?;
-            }
-            remaining = &remaining[next + size + 2..];
-        }
-        if !remaining.is_empty() {
+                if !blobs
+                    .fill_buf()
+                    .map_err(|_| "candidate_blob_read")?
+                    .is_empty()
+                {
+                    return Err("candidate_blob_read");
+                }
+                Ok(expected)
+            },
+        )?;
+        if !status.success() {
             return Err("candidate_blob_read");
         }
         if reopened {
@@ -605,13 +590,11 @@ impl Worktree {
         for check in checks {
             stop.check()?;
             let path = view.join("checkout").join(&check.path);
-            let mut value = String::new();
-            if let Some(file) = open_source(&path)? {
-                file.take(MAX_FILE_BYTES as u64 + 1)
-                    .read_to_string(&mut value)
-                    .map_err(|_| "candidate_check_file")?;
-            }
-            if value.len() > MAX_FILE_BYTES || !value.contains(&check.contains) {
+            let matched = match open_source(&path)? {
+                Some(file) => contains_text(file, &check.contains, stop)?,
+                None => false,
+            };
+            if !matched {
                 failures.push(format!(
                     "В {} не найдена согласованная строка {}",
                     check.path, check.contains
@@ -630,11 +613,10 @@ impl Worktree {
         excluded: &[PathBuf],
         stop: &Cancel,
     ) -> Result<String> {
-        let mut remaining = MAX_BYTES;
         let mut files = Vec::with_capacity(inputs.len());
         for relative in &inputs {
             stop.check()?;
-            files.push(copy_input(root, path, relative, &mut remaining)?);
+            files.push(copy_input(root, path, relative, stop)?);
         }
         if file_names(root, excluded, stop)? != inputs
             || object_id(command(
@@ -673,14 +655,9 @@ impl Worktree {
 
 fn check_view_files(root: &Path, expected: &mut BTreeSet<String>, stop: &Cancel) -> Result<()> {
     let mut pending = vec![root.to_owned()];
-    let mut visited = 0;
     while let Some(path) = pending.pop() {
         for child in fs::read_dir(path).map_err(|_| "candidate_view")? {
             stop.check()?;
-            visited += 1;
-            if visited > MAX_FILES * 4 {
-                return Err("candidate_view_limit");
-            }
             let child = child.map_err(|_| "candidate_view")?;
             let path = child.path();
             let relative = path
@@ -691,11 +668,12 @@ fn check_view_files(root: &Path, expected: &mut BTreeSet<String>, stop: &Cancel)
             let kind = child.file_type().map_err(|_| "candidate_view")?;
             if kind.is_dir()
                 && expected
-                    .iter()
-                    .any(|file| Path::new(file).starts_with(relative))
+                    .range(format!("{relative}/")..)
+                    .next()
+                    .is_some_and(|name| Path::new(name).starts_with(relative))
             {
                 pending.push(path);
-            } else if !kind.is_file() || !expected.remove(relative) {
+            } else if !(kind.is_file() || kind.is_symlink()) || !expected.remove(relative) {
                 return Err("candidate_view_changed");
             }
         }
@@ -709,12 +687,8 @@ fn check_view_files(root: &Path, expected: &mut BTreeSet<String>, stop: &Cancel)
 fn check_inputs(root: &Path, files: &[InputFile], stop: &Cancel) -> Result<()> {
     for entry in files {
         stop.check()?;
-        let current = open_source(&root.join(&entry.relative))?
-            .as_ref()
-            .map(ReadIdentity::capture)
-            .transpose()
-            .map_err(|_| "worktree_source_changed")?;
-        if current != entry.identity {
+        let current = inspect_input(root, &entry.relative)?.0;
+        if current.identity != entry.identity || current.link != entry.link {
             return Err("worktree_source_changed");
         }
     }
@@ -723,39 +697,66 @@ fn check_inputs(root: &Path, files: &[InputFile], stop: &Cancel) -> Result<()> {
 
 fn write_snapshot_tree(path: &Path, files: &[InputFile], stop: &Cancel) -> Result<String> {
     command(path, &["read-tree", "--empty"], None, stop)?;
-    let files: Vec<_> = files
-        .iter()
-        .filter(|entry| entry.identity.is_some())
-        .collect();
-    if !files.is_empty() {
-        let mut paths = String::new();
-        for entry in &files {
-            // Prefix paths with "./" so repository filenames cannot be
-            // mistaken for hash-object options or special input syntax.
+    let mut index = Vec::new();
+    let mut paths = String::new();
+    let mut regular = Vec::new();
+    for entry in files {
+        if let Some(link) = &entry.link {
+            let id = object_id(input_command(link.as_os_str().as_bytes(), |input| {
+                command(path, &["hash-object", "-w", "--stdin"], Some(input), stop)
+            })?)?;
+            write!(index, "120000 {id}\t{}\0", entry.relative).map_err(|_| "worktree_index")?;
+        } else if entry.identity.is_some() {
             paths.push_str("./");
             paths.push_str(&entry.relative);
             paths.push('\n');
+            regular.push(entry);
         }
-        let ids = input_command(paths.as_bytes(), |input| {
-            command(
-                path,
-                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-                Some(input),
-                stop,
-            )
-        })?;
-        let ids = std::str::from_utf8(&ids)
-            .map_err(|_| "worktree_git_object")?
-            .lines()
-            .collect::<Vec<_>>();
-        if ids.len() != files.len() || ids.iter().any(|id| !valid_object(id)) {
+    }
+    if !regular.is_empty() {
+        let input = local::anonymous_input(paths.as_bytes()).map_err(|_| "worktree_git_input")?;
+        let (_, status) = git::stream(
+            path,
+            &[
+                "-c",
+                "core.fsync=all",
+                "hash-object",
+                "-w",
+                "--no-filters",
+                "--stdin-paths",
+            ],
+            Some(input),
+            GIT_TIMEOUT,
+            stop,
+            |out| {
+                let mut line = String::new();
+                for entry in regular {
+                    line.clear();
+                    out.read_line(&mut line)
+                        .map_err(|_| "worktree_git_object")?;
+                    let id = line
+                        .strip_suffix('\n')
+                        .filter(|id| valid_object(id))
+                        .ok_or("worktree_git_object")?;
+                    let mode = if entry.executable { "100755" } else { "100644" };
+                    write!(index, "{mode} {id}\t{}\0", entry.relative)
+                        .map_err(|_| "worktree_index")?;
+                }
+                if !out
+                    .fill_buf()
+                    .map_err(|_| "worktree_git_object")?
+                    .is_empty()
+                {
+                    return Err("worktree_git_object");
+                }
+                Ok(())
+            },
+        )?;
+        if !status.success() {
             return Err("worktree_git_object");
         }
-        let mut index = Vec::new();
-        for (entry, id) in files.iter().zip(ids) {
-            let mode = if entry.executable { "100755" } else { "100644" };
-            write!(index, "{mode} {id}\t{}\0", entry.relative).map_err(|_| "worktree_index")?;
-        }
+    }
+    if !index.is_empty() {
         input_command(&index, |input| {
             command(
                 path,
@@ -769,7 +770,8 @@ fn write_snapshot_tree(path: &Path, files: &[InputFile], stop: &Cancel) -> Resul
 }
 
 fn file_names(root: &Path, excluded: &[PathBuf], stop: &Cancel) -> Result<BTreeSet<String>> {
-    let names = command(
+    let mut names = BTreeSet::new();
+    git_records(
         root,
         &[
             "ls-files",
@@ -778,32 +780,47 @@ fn file_names(root: &Path, excluded: &[PathBuf], stop: &Cancel) -> Result<BTreeS
             "--exclude-standard",
             "-z",
         ],
-        None,
         stop,
+        |path| {
+            if local_fs::protected_path(Path::new(path))
+                || excluded
+                    .iter()
+                    .any(|prefix| root.join(path).starts_with(prefix))
+            {
+                return Ok(());
+            }
+            if !super::plan::valid_path(path) {
+                return Err("worktree_path_scope");
+            }
+            names.insert(path.to_owned());
+            Ok(())
+        },
     )?;
-    let mut paths = BTreeSet::new();
-    if names.is_empty() {
-        return Ok(paths);
-    }
-    let names = names.strip_suffix(&[0]).ok_or("worktree_git_encoding")?;
-    for path in names.split(|byte| *byte == 0) {
-        let path = std::str::from_utf8(path).map_err(|_| "worktree_path_encoding")?;
-        if local_fs::protected_path(Path::new(path))
-            || excluded
-                .iter()
-                .any(|prefix| root.join(path).starts_with(prefix))
-        {
-            continue;
+    Ok(names)
+}
+
+fn git_records(
+    root: &Path,
+    args: &[&str],
+    stop: &Cancel,
+    mut visit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let (_, status) = git::stream(root, args, None, GIT_TIMEOUT, stop, |out| {
+        let mut field = Vec::new();
+        loop {
+            field.clear();
+            if out
+                .read_until(0, &mut field)
+                .map_err(|_| "worktree_git_encoding")?
+                == 0
+            {
+                return Ok(());
+            }
+            let row = field.strip_suffix(&[0]).ok_or("worktree_git_encoding")?;
+            visit(std::str::from_utf8(row).map_err(|_| "worktree_path_encoding")?)?;
         }
-        if !super::plan::valid_path(path) {
-            return Err("worktree_path_scope");
-        }
-        paths.insert(path.to_owned());
-        if paths.len() > MAX_FILES {
-            return Err("worktree_file_limit");
-        }
-    }
-    Ok(paths)
+    })?;
+    status.success().then_some(()).ok_or("worktree_git_failed")
 }
 
 fn open_source(path: &Path) -> Result<Option<File>> {
@@ -816,53 +833,204 @@ fn open_source(path: &Path) -> Result<Option<File>> {
     }
 }
 
-fn copy_input(
-    root: &Path,
-    checkout: &Path,
-    relative: &str,
-    remaining: &mut usize,
-) -> Result<InputFile> {
-    let Some(mut source) = open_source(&root.join(relative))? else {
-        return Ok(InputFile {
-            relative: relative.into(),
-            identity: None,
-            executable: false,
-        });
-    };
-    let identity = ReadIdentity::capture(&source).map_err(|_| "worktree_file_read")?;
-    let limit = (*remaining).min(MAX_FILE_BYTES);
-    if identity.size() > limit as u64 {
-        return Err("worktree_copy_limit");
+/// Only recreate links whose resolution stays inside the isolated checkout. Leading
+/// parent components are relative to the link's real parent; an internal `..` could
+/// follow a preceding symlink first, so cannot be normalized safely.
+fn validate_link(relative: &str, link: &Path) -> Result<()> {
+    let mut parents = Path::new(relative)
+        .parent()
+        .ok_or("worktree_link_scope")?
+        .components()
+        .count();
+    let mut normal = false;
+    for part in link.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if !normal && parents > 0 => parents -= 1,
+            Component::Normal(name)
+                if name != ".git" && !local_fs::protected_path(Path::new(name)) =>
+            {
+                normal = true
+            }
+            _ => return Err("worktree_link_scope"),
+        }
     }
-    let executable = source.metadata().map_err(|_| "worktree_file_type")?.mode() & 0o111 != 0;
-    let mut data = Vec::with_capacity(identity.size() as usize);
-    Read::by_ref(&mut source)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| "worktree_file_read")?;
-    if data.len() > limit
-        || ReadIdentity::capture(&source).map_err(|_| "worktree_source_changed")? != identity
-    {
-        return Err("worktree_source_changed");
+    Ok(())
+}
+
+fn inspect_input(root: &Path, relative: &str) -> Result<(InputFile, Option<File>)> {
+    let path = root.join(relative);
+    let mut entry = InputFile {
+        relative: relative.into(),
+        identity: None,
+        executable: false,
+        link: None,
+    };
+    match open_source(&path) {
+        Ok(Some(file)) => {
+            entry.identity = Some(ReadIdentity::capture(&file).map_err(|_| "worktree_file_read")?);
+            entry.executable =
+                file.metadata().map_err(|_| "worktree_file_type")?.mode() & 0o111 != 0;
+            Ok((entry, Some(file)))
+        }
+        Ok(None) => Ok((entry, None)),
+        Err(code) => {
+            let link = local_fs::read_link_nofollow(&path).map_err(|_| code)?;
+            validate_link(relative, &link)?;
+            entry.link = Some(link);
+            Ok((entry, None))
+        }
+    }
+}
+
+fn copy_input(root: &Path, checkout: &Path, relative: &str, stop: &Cancel) -> Result<InputFile> {
+    let (entry, source) = inspect_input(root, relative)?;
+    if source.is_none() && entry.link.is_none() {
+        return Ok(entry);
     }
     let target = checkout.join(relative);
     fs::create_dir_all(target.parent().ok_or("worktree_path_scope")?)
         .map_err(|_| "worktree_directory_create")?;
-    let mut dest = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(if executable { 0o700 } else { 0o600 })
-        .open(&target)
-        .map_err(|_| "worktree_file_create")?;
-    dest.write_all(&data)
-        .and_then(|()| dest.sync_all())
-        .map_err(|_| "worktree_file_copy")?;
-    *remaining -= data.len();
-    Ok(InputFile {
-        relative: relative.into(),
-        identity: Some(identity),
-        executable,
-    })
+    if let Some(link) = &entry.link {
+        symlink(link, &target).map_err(|_| "worktree_file_copy")?;
+    } else if let Some(mut source) = source {
+        let mut dest = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(if entry.executable { 0o700 } else { 0o600 })
+            .open(&target)
+            .map_err(|_| "worktree_file_create")?;
+        let identity = entry.identity.as_ref().ok_or("worktree_file_read")?;
+        copy_bytes(&mut source, &mut dest, identity.size(), stop)?;
+        if ReadIdentity::capture(&source).as_ref().ok() != Some(identity) {
+            return Err("worktree_source_changed");
+        }
+        dest.sync_all().map_err(|_| "worktree_file_copy")?;
+    }
+    Ok(entry)
+}
+
+fn copy_bytes(
+    mut input: impl Read,
+    mut dest: impl Write,
+    mut remaining: u64,
+    stop: &Cancel,
+) -> Result<()> {
+    let mut block = [0u8; 64 * 1024];
+    while remaining > 0 {
+        stop.check()?;
+        let count = remaining.min(block.len() as u64) as usize;
+        input
+            .read_exact(&mut block[..count])
+            .map_err(|_| "worktree_file_read")?;
+        dest.write_all(&block[..count])
+            .map_err(|_| "worktree_file_copy")?;
+        remaining -= count as u64;
+    }
+    Ok(())
+}
+
+/// Validate the complete UTF-8 file while retaining only enough text for a
+/// match or a partial character at a buffer boundary.
+fn contains_text(mut input: impl Read, needle: &str, stop: &Cancel) -> Result<bool> {
+    let mut bytes = vec![0; 64 * 1024 + needle.len() + 4];
+    let mut retained = 0;
+    let mut found = false;
+    loop {
+        stop.check()?;
+        let count = input
+            .read(&mut bytes[retained..])
+            .map_err(|_| "candidate_check_file")?;
+        let end = retained + count;
+        let valid = match std::str::from_utf8(&bytes[..end]) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && count != 0 => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()])
+                    .map_err(|_| "candidate_check_file")?
+            }
+            Err(_) => return Err("candidate_check_file"),
+        };
+        found = found || valid.contains(needle);
+        if count == 0 {
+            return Ok(found);
+        }
+        let start = if found {
+            valid.len()
+        } else {
+            valid.ceil_char_boundary(valid.len().saturating_sub(needle.len().saturating_sub(1)))
+        };
+        bytes.copy_within(start..end, 0);
+        retained = end - start;
+    }
+}
+
+fn verify_or_create_blob(
+    checkout: &Path,
+    name: &str,
+    mode: &str,
+    size: u64,
+    blobs: &mut dyn BufRead,
+    reopened: bool,
+    stop: &Cancel,
+) -> Result<()> {
+    let target = checkout.join(name);
+    if !reopened {
+        fs::create_dir_all(target.parent().ok_or("candidate_tree")?)
+            .map_err(|_| "candidate_view")?;
+    }
+    if mode == "120000" {
+        // Linux readlink/symlink uses a single PATH_MAX-sized target. A bogus
+        // larger object must not allocate an arbitrary blob as a path.
+        if size > 4096 {
+            return Err("worktree_link_scope");
+        }
+        let mut text = vec![0; size as usize];
+        blobs
+            .read_exact(&mut text)
+            .map_err(|_| "candidate_blob_read")?;
+        let value = Path::new(std::ffi::OsStr::from_bytes(&text));
+        validate_link(name, value)?;
+        if reopened {
+            if local_fs::read_link_nofollow(&target).ok().as_deref() != Some(value) {
+                return Err("candidate_view_changed");
+            }
+        } else {
+            symlink(value, target).map_err(|_| "candidate_view")?;
+        }
+    } else if reopened {
+        let mut old = open_source(&target)?.ok_or("candidate_view_changed")?;
+        let meta = old.metadata().map_err(|_| "candidate_view")?;
+        if meta.len() != size || (meta.mode() & 0o111 != 0) != (mode == "100755") {
+            return Err("candidate_view_changed");
+        }
+        let mut block = [0u8; 64 * 1024];
+        let mut left = size;
+        while left > 0 {
+            stop.check()?;
+            let bytes = blobs.fill_buf().map_err(|_| "candidate_blob_read")?;
+            if bytes.is_empty() {
+                return Err("candidate_blob_read");
+            }
+            let n = left.min(bytes.len().min(block.len()) as u64) as usize;
+            old.read_exact(&mut block[..n])
+                .map_err(|_| "candidate_view_changed")?;
+            if bytes[..n] != block[..n] {
+                return Err("candidate_view_changed");
+            }
+            blobs.consume(n);
+            left -= n as u64;
+        }
+    } else {
+        let mut f = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(if mode == "100755" { 0o700 } else { 0o600 })
+            .open(&target)
+            .map_err(|_| "candidate_view")?;
+        copy_bytes(blobs, &mut f, size, stop)?;
+        f.sync_all().map_err(|_| "candidate_view")?;
+    }
+    Ok(())
 }
 
 fn input_command(data: &[u8], execute: impl FnOnce(File) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
@@ -918,6 +1086,109 @@ mod tests {
         }
     }
 
+    #[test]
+    fn streamed_content_checks_preserve_utf8_and_cross_chunk_matches() {
+        let stop = Cancel::default();
+        let needle = "x→y";
+        let mut text = vec![b'a'; 64 * 1024 + needle.len() + 2];
+        text.extend_from_slice(needle.as_bytes());
+        assert!(contains_text(text.as_slice(), needle, &stop).unwrap());
+        assert!(!contains_text(text.as_slice(), "missing", &stop).unwrap());
+        text.push(0xff);
+        assert_eq!(
+            contains_text(text.as_slice(), needle, &stop),
+            Err("candidate_check_file")
+        );
+    }
+
+    #[test]
+    fn a_small_repair_in_a_large_checkout_keeps_links_and_can_fix_whitespace() {
+        let root = Fixture(
+            std::env::temp_dir().join(format!("ansa-large-worktree-{}", std::process::id())),
+        );
+        local_fs::create_private_leaf(&root.0).unwrap();
+        let repo = root.0.join("source");
+        let storage = root.0.join("storage");
+        local_fs::create_private_leaf(&repo).unwrap();
+        local_fs::create_private_leaf(&storage).unwrap();
+        let stop = Cancel::default();
+        command(&repo, &["init", "--quiet"], None, &stop).unwrap();
+        command(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=f@localhost",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+            None,
+            &stop,
+        )
+        .unwrap();
+        let large = File::create(repo.join("large.bin")).unwrap();
+        // Above both former global byte ceilings, without making a large Git fixture.
+        large.set_len(128 * 1024 * 1024 + 1).unwrap();
+        fs::create_dir(repo.join("files")).unwrap();
+        for id in 0..4096 {
+            File::create(repo.join(format!("files/{id}"))).unwrap();
+        }
+        fs::write(repo.join("README.md"), "original\n").unwrap();
+        symlink("../README.md", repo.join("files/readme")).unwrap();
+        let worktree = Worktree::capture(&repo, &storage, &[], &stop).unwrap();
+        assert_eq!(
+            local_fs::read_link_nofollow(&worktree.path.join("files/readme")).unwrap(),
+            Path::new("../README.md")
+        );
+        let mode = command(
+            worktree.path(),
+            &["ls-tree", "HEAD", "files/readme"],
+            None,
+            &stop,
+        )
+        .unwrap();
+        assert!(mode.starts_with(b"120000 blob "));
+        fs::write(worktree.path.join("README.md"), "changed \n").unwrap();
+        let scope = ["README.md".to_string()];
+        let first = worktree.candidate(0, &scope, &stop).unwrap();
+        let issue = worktree.whitespace_finding(&first, &stop).unwrap().unwrap();
+        assert!(issue.contains("README.md:1:"), "{issue}");
+        assert_eq!(
+            worktree.local_branch(&first, &stop),
+            Err("candidate_diff_check")
+        );
+        fs::write(worktree.path.join("README.md"), "changed\n").unwrap();
+        let repaired = worktree.candidate(1, &scope, &stop).unwrap();
+        assert_eq!(worktree.whitespace_finding(&repaired, &stop).unwrap(), None);
+        let view = worktree.frozen_view(&repaired, 1, "{}", &stop).unwrap();
+        let checkout = view.join("checkout");
+        assert_eq!(
+            fs::metadata(checkout.join("large.bin")).unwrap().len(),
+            128 * 1024 * 1024 + 1
+        );
+        assert_eq!(
+            fs::read(checkout.join("files/readme")).unwrap(),
+            b"changed\n"
+        );
+        assert_eq!(
+            worktree.frozen_view(&repaired, 1, "{}", &stop).unwrap(),
+            view
+        );
+        fs::remove_file(checkout.join("files/readme")).unwrap();
+        symlink("different", checkout.join("files/readme")).unwrap();
+        assert_eq!(
+            worktree.frozen_view(&repaired, 1, "{}", &stop),
+            Err("candidate_view_changed")
+        );
+        symlink("../../outside", repo.join("files/outside")).unwrap();
+        assert!(matches!(
+            inspect_input(&repo, "files/outside"),
+            Err("worktree_link_scope")
+        ));
+    }
     #[test]
     fn baseline_contains_dirty_files_and_leaves_source_head_and_index_unchanged() {
         let root = Fixture(

@@ -5,17 +5,31 @@ pub mod summary;
 
 use crate::{protocol::json::Json, provider::request::Request};
 
+fn token_units(c: char) -> usize {
+    match c {
+        c if c.is_ascii_alphanumeric() || c == ' ' => 1,
+        c if c.is_ascii() => 3,
+        c if u32::from(c) >= 0x1f000 => 8,
+        _ => 4,
+    }
+}
+
 pub(crate) fn estimate_text_tokens(text: &str) -> usize {
-    let units: usize = text
-        .chars()
-        .map(|character| match character {
-            c if c.is_ascii_alphanumeric() || c == ' ' => 1,
-            c if c.is_ascii() => 3,
-            c if u32::from(c) >= 0x1f000 => 8,
-            _ => 4,
-        })
-        .sum();
-    units.div_ceil(4)
+    text.chars().map(token_units).sum::<usize>().div_ceil(4)
+}
+
+/// Return the UTF-8 suffix within the same token estimate used for admission.
+pub(crate) fn token_suffix(text: &str, budget: usize) -> &str {
+    let mut units = budget.saturating_mul(4);
+    let mut start = text.len();
+    for (index, c) in text.char_indices().rev() {
+        let Some(remaining) = units.checked_sub(token_units(c)) else {
+            break;
+        };
+        units = remaining;
+        start = index;
+    }
+    &text[start..]
 }
 
 pub(crate) fn estimate_request_tokens(request: &Request) -> usize {

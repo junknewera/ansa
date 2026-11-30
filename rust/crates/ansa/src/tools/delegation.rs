@@ -22,6 +22,7 @@ pub(crate) enum Revision {
     V1,
     V2,
     V3,
+    V4,
 }
 
 impl Revision {
@@ -30,6 +31,7 @@ impl Revision {
             "ansa_delegate_v1" => Ok(Self::V1),
             "ansa_delegate_v2" => Ok(Self::V2),
             "ansa_delegate_v3" => Ok(Self::V3),
+            "ansa_delegate_v4" => Ok(Self::V4),
             _ => Err("delegate_revision"),
         }
     }
@@ -46,7 +48,7 @@ impl Revision {
             {
                 Self::V2
             } else {
-                Self::V3
+                Self::V4
             },
         )
     }
@@ -69,9 +71,9 @@ fn descriptor(revision: Revision) -> Descriptor {
             description: "Give one independent task to a helper and receive its final status, summary and findings. Include the context the helper needs. Empty paths allow workspace research. For file changes specify the relative files or directories the helper may read and edit. The lead can run tests itself.".into(),
             schema: Json::parse(r#"{"type":"object","properties":{"task":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}},"required":["task","paths"],"additionalProperties":false}"#).expect("delegate tool schema"),
         },
-        Revision::V2 | Revision::V3 => Descriptor {
+        Revision::V2 | Revision::V3 | Revision::V4 => Descriptor {
             name: NAME.into(),
-            revision: if matches!(revision, Revision::V3) { "ansa_delegate_v3" } else { "ansa_delegate_v2" }.into(),
+            revision: match revision { Revision::V4 => "ansa_delegate_v4", Revision::V3 => "ansa_delegate_v3", _ => "ansa_delegate_v2" }.into(),
             description: "Give one independent task to a helper and receive its final status, summary and findings. Include the context the helper needs. Use paths for relative files or directories the helper may read and edit. Use read_paths for additional relative files or directories the helper may only read. Pass [] for an unused list. With both lists empty, the helper can research the workspace without editing. The lead can run tests itself.".into(),
             schema: Json::parse(r#"{"type":"object","properties":{"task":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"read_paths":{"type":"array","items":{"type":"string"}}},"required":["task","paths","read_paths"],"additionalProperties":false}"#).expect("delegate tool schema"),
         },
@@ -127,10 +129,12 @@ fn extension(revision: Revision) -> &'static [Descriptor] {
     static V1: OnceLock<Vec<Descriptor>> = OnceLock::new();
     static V2: OnceLock<Vec<Descriptor>> = OnceLock::new();
     static V3: OnceLock<Vec<Descriptor>> = OnceLock::new();
+    static V4: OnceLock<Vec<Descriptor>> = OnceLock::new();
     let slot = match revision {
         Revision::V1 => &V1,
         Revision::V2 => &V2,
         Revision::V3 => &V3,
+        Revision::V4 => &V4,
     };
     slot.get_or_init(|| build_extension(revision))
 }
@@ -138,7 +142,7 @@ fn extension(revision: Revision) -> &'static [Descriptor] {
 fn build_extension(revision: Revision) -> Vec<Descriptor> {
     let tool = descriptor(revision);
     let mut extra = Vec::new();
-    if matches!(revision, Revision::V3) {
+    if matches!(revision, Revision::V3 | Revision::V4) {
         extra.push(Descriptor {
             name: START.into(), revision: "ansa_start_agent_v1".into(),
             description: "Start an independent helper. Returns agent_id as soon as the assignment is saved. Use agent_status to read its public messages, tool results and final report. Paths and read_paths have the same scope as delegate_task.".into(),

@@ -862,6 +862,12 @@ impl State {
                 self.input_history.retry(None);
                 self.copy.retry(None);
             }
+            EventPayload::ProviderRetry { attempt, delay_ms } if io.raw.is_none() => io.status(
+                &format!("ansa: retrying provider, attempt {attempt} in {delay_ms} ms\n"),
+            ),
+            EventPayload::ProviderAttempt { attempt } if io.raw.is_none() => {
+                io.status(&format!("ansa: provider attempt {attempt}\n"))
+            }
             EventPayload::FollowupQueued { .. } => {}
             EventPayload::FollowupIncluded { commands }
             | EventPayload::FollowupDelivered { commands } => {

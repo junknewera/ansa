@@ -259,20 +259,31 @@ async fn early_parent_final_waits_for_late_unknown_child_write_and_manual_resume
     let (live, active) = watch::channel(0);
     let opened = live.clone();
     let settled = Arc::new(AtomicBool::new(false));
-    let cancelled = settled.clone();
+    let finished = settled.clone();
     let options = Options {
         directory: Some(directory.clone()),
         delegate: Some(Arc::new(move |_, _, call, _| {
             assert_eq!(call.name, START);
             opened.send_replace(1);
+            let live = opened.clone();
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                finished.store(true, Ordering::Release);
+                live.send_replace(0);
+            });
             Outcome::succeeded(r#"{"status":"started","agent_id":"child"}"#.into())
         })),
         delegate_scope: Some(DelegateScope {
             active,
-            cancel: Arc::new(move || {
-                // The child writes its uncertain outcome while the owner's final drains it.
-                cancelled.store(true, Ordering::Release);
-                live.send_replace(0);
+            cancel: Arc::new(|| panic!("the lead's final answer cancelled its helper")),
+            report: Arc::new(|id, _| {
+                Json::parse(
+                    &serde_json::json!({
+                        "agent_id": id, "state": "paused", "active": false, "report": null,
+                    })
+                    .to_string(),
+                )
             }),
             inspect_writer: Arc::new(move |id, _, _| {
                 assert_eq!(id, "child");

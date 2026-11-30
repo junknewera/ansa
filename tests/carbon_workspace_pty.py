@@ -1415,6 +1415,9 @@ def async_agent_steering(screen, root, cwd):
         return session_cases.decode({p.name: p.read_bytes() for p in child.glob("part-*.log")})
     assert not any(event["kind"] == "done" for event in child_records())
     assert f"/steer {agent}" in visible(screen)
+    screen.send("What is the helper doing?\r")
+    until(screen, lambda frame: "WAIT_SIDE_REPLY" in frame, "lead replies while agent_status waits")
+    assert not any(event["kind"] == "done" for event in child_records())
     local(screen, "/steer unknown-agent Read second.txt now.")
     until(screen, lambda frame: "not running in this conversation" in frame, "foreign helper ID rejected")
     screen.send(b"\x15")
@@ -1465,6 +1468,23 @@ def async_agent_lifecycle(screen, root, cwd, scenario):
     parent = sessions / json.loads((child / "info.json").read_text())["parent"]
     def events(path):
         return session_cases.decode({part.name: part.read_bytes() for part in path.glob("part-*.log")})
+    if scenario in ("early-final", "pause"):
+        before = "pause" if scenario == "pause" else "response"
+        until(screen, lambda _: any(row["kind"] == before and (before == "pause"
+              or "LEAD_EARLY_FINAL" in str(row)) for row in events(parent)), "lead tried to stop")
+        assert not any(row["kind"] in ("cancel", "pause", "done") for row in events(child))
+        (cwd / "finish-held-helper").touch()
+        (cwd / "hold-child-response").unlink()
+        until(screen, lambda _: any(row["kind"] == "done" for row in events(child)), "helper finished")
+        if scenario == "pause":
+            screen.send(b"\r")
+        until(screen, lambda frame: "LEAD_INCORPORATED_FINISHED_FIRST" in frame
+              and any(row["kind"] == "done" for row in events(parent)), "parent synthesized helper report")
+        handoffs = [row for row in events(parent) if row["kind"] == "helper_reports"]
+        assert len(handoffs) == 1 and handoffs[0]["reports"][0]["agent_id"] == child.name
+        assert len([row for row in events(child) if row["kind"] == "intent"]) == 1
+        local(screen, "/exit")
+        return "normal"
     if scenario == "cancel":
         screen.send(b"\x03")
     if scenario == "exit":
@@ -1476,9 +1496,7 @@ def async_agent_lifecycle(screen, root, cwd, scenario):
     rows = events(child)
     assert any(row["kind"] in ("cancel", "pause") for row in rows), rows[-1]["kind"]
     assert [row["invocation"]["arguments"]["path"] for row in rows if row["kind"] == "intent"] == ["first.txt"]
-    if scenario != "early-final": return "signal"
-    local(screen, "/exit")
-    return "normal"
+    return "signal"
 
 
 def orchestration_direct(screen, root, cwd):
@@ -1576,6 +1594,31 @@ def orchestration_direct(screen, root, cwd):
           "restored sessions keep separate numbered runs in one group")
     local(restored, "/exit")
     assert restored.finish()["exit"] == 0
+    return "normal"
+
+
+def orchestration_whitespace_repair(screen, root, cwd):
+    def git(*args, path=cwd):
+        return subprocess.check_output(["git", *args], cwd=path, text=True)
+
+    git("init", "-q")
+    (cwd / "report.txt").write_text("before fixture \n")
+    git("add", "report.txt")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "-qm", "fixture")
+    (cwd / "linked-report").symlink_to("report.txt")
+    local(screen, "/propose ORCHESTRATION_WRITE_FIXTURE")
+    until(screen, lambda frame: "Start" in frame and "Refine" in frame, "reviewable plan")
+    screen.send(b"\r")
+    until(screen, lambda frame: "ansa-result готова" in frame, "repaired and released the same run", timeout=20)
+    checkout, = (root / "home/.ansa/orchestration").glob("*/*/checkout")
+    first = (checkout.parent / "candidate-0").read_text()
+    repaired = (checkout.parent / "candidate-1").read_text()
+    assert first != repaired == git("rev-parse", "ansa-result", path=checkout).strip()
+    assert git("show", first + ":report.txt", path=checkout) == "after fixture \n"
+    assert git("show", repaired + ":report.txt", path=checkout) == "after fixture\n"
+    assert git("ls-tree", repaired, "linked-report", path=checkout).startswith("120000 blob ")
+    assert (cwd / "report.txt").read_text() == "before fixture \n"
+    local(screen, "/exit")
     return "normal"
 
 
@@ -2679,7 +2722,9 @@ def siwc_terminal_progress(screen, root, cwd):
 def siwc_terminal_exec(screen, root, cwd):
     (cwd / "kept").mkdir()
     (cwd / "kept/check-fixture.sh").write_text(
-        "printf 'checking workspace\\nerror[E0061]: fixture failure\\n' >&2\nexit 7\n")
+        "printf 'checking workspace\\n'\n"
+        "awk 'BEGIN { for (i=0; i<16000; i++) print \"compile progress\" }'\n"
+        "printf 'error[E0061]: fixture failure\\n' >&2\nexit 7\n")
     report = cwd / "review.txt"
     report.write_text("before\n")
     subprocess.run(["git", "init", "-q"], cwd=cwd, check=True)
@@ -2760,7 +2805,10 @@ def siwc_terminal_exec(screen, root, cwd):
     _, [failed], _ = submit("TEST_EXEC_FAIL", "error[E0061]: fixture failure")
     assert {item["terminal"] for item in [cold, diff, changed, state, long, failed]} == {diff["terminal"]}
     assert state["output"] == "kept:remembered\n" and long["output"] == "START\nEND\n"
-    assert failed["exit_code"] == 7 and "checking workspace" in failed["output"]
+    assert failed["exit_code"] == 7 and failed["truncated"]
+    assert failed["output"].startswith("checking workspace\n")
+    assert "[... output omitted ...]" in failed["output"]
+    assert failed["output"].endswith("error[E0061]: fixture failure\n")
     assert " · exit 7" in body(screen) and "checking workspace" not in body(screen)
     _, [background], _ = submit("TEST_EXEC_BACKGROUND")
     assert background["exit_code"] == 0 and background["output"].startswith("now\n")
@@ -3068,6 +3116,9 @@ def stale_capture_batch(screen, root, cwd):
         screen.send(prompt + "\r")
         index = number * 2
         initial = request(index)
+        if number == 0:
+            until(screen, lambda frame: re.search(r"[2-9] s this request", frame),
+                  "first request's independent clock")
         token = re.search(r"instruction_token is ([a-f0-9]{64})\.", initial["instructions"])[1]
         arguments = {"read_file": {"path": "evidence.txt", "offset": 0, "max_bytes": 1024,
                                    "instruction_token": token},
@@ -3077,6 +3128,9 @@ def stale_capture_batch(screen, root, cwd):
                   "status": "completed"} for n, name in enumerate(names)]
         reply(index, items)
         following = request(index + 1)
+        if number == 0:
+            until(screen, lambda frame: re.search(r"0 s this request · last event 0 s ago · turn [2-9] s", frame),
+                  "second silent request starts fresh while the turn keeps its age")
         outputs = {entry["call_id"]: json.loads(entry["output"]) for entry in following["input"]
                    if entry.get("type") == "function_call_output"}
         assert [outputs[item["call_id"]].get("content") if name == "read_file" else
@@ -3084,7 +3138,8 @@ def stale_capture_batch(screen, root, cwd):
                     marker if name == "read_file" else "terminal_unknown" for name in names]
         reply(index + 1, [{"type": "message", "id": f"final_{index}", "role": "assistant",
                            "status": "completed", "content": [{"type": "output_text", "text": "Inspected."}]}])
-        until(screen, lambda _: completed(root, prompt), "both tool results committed in the original turn")
+        until(screen, lambda _: completed(root, prompt) and "Ctrl+C stop" not in screen.vt.line(-2),
+              "both tool results committed and Carbon ready for a fresh turn")
     assert not any(record["kind"] == "pause" for record in records(root))
     local(screen, "/exit")
     return "normal"
@@ -3109,6 +3164,7 @@ def main():
              ("async-agent-steering", async_agent_steering),
              *((f"async-agent-{scenario}", lambda *args, scenario=scenario: async_agent_lifecycle(*args, scenario)) for scenario in ("early-final", "pause", "cancel", "exit")),
              ("orchestration-candidate", orchestration_candidate),
+             ("orchestration-whitespace-repair", orchestration_whitespace_repair),
              ("orchestration-review-resume", orchestration_review_resume),
              ("orchestration-review-resume-multiple", lambda *a: orchestration_review_resume(*a, True)),
              ("active-plan-clarification", active_plan_clarification),

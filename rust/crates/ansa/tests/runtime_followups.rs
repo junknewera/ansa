@@ -1944,6 +1944,7 @@ async fn timeout_keeps_one_tool_receipt_and_distinguishes_included_from_sent() {
         "queued"
     );
     timed_out.release();
+    fixture::until(&handle, |event| matches!(event, EventPayload::RuntimeError {diagnostic, ..} if diagnostic == "http_timeout")).await;
     fixture::until(
         &handle,
         |e| matches!(e,EventPayload::FrontendSnapshot(s) if s.state=="paused" && !s.worker_busy),

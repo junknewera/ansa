@@ -794,6 +794,10 @@ async fn stop_children(run: &mut Run, children: &mut [Child]) -> Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
+pub(super) fn report_excerpts(result: &ChildResult) -> Vec<&str> {
+    plus::findings_excerpts(result, 140)
+}
+
 fn dependency_evidence(run: &Run, task: &Step) -> Result<Option<Json>> {
     if task.depends_on.is_empty() {
         return Ok(None);
@@ -911,8 +915,11 @@ fn run_command_checks(
     stop: &Cancel,
 ) -> Result<(Vec<String>, Vec<super::carbon::OutputView>)> {
     let checks = run.plan().command_checks();
+    let whitespace = worktree.whitespace_finding(candidate, stop)?;
+    let clean_diff = whitespace.is_none();
+    let mut failures: Vec<_> = whitespace.into_iter().collect();
     if checks.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((failures, Vec::new()));
     }
     let storage = worktree.path().parent().ok_or("worktree_storage")?;
     let runner = ProcessRunner::new(
@@ -924,12 +931,13 @@ fn run_command_checks(
         .context()
         .and_then(|context| context.check_timeout_ms)
         .unwrap_or_else(|| factory.settings.process_timeout_ms.clamp(1, 300_000));
-    let mut failures = Vec::new();
     let mut passed = Vec::new();
     for (index, check) in checks.iter().enumerate() {
         stop.check()?;
         if let Some(view) = candidate_diff_check(&check.argv) {
-            passed.push(view);
+            if clean_diff {
+                passed.push(view);
+            }
             continue;
         }
         let invocation = check_invocation(run, candidate, attempt, index, &check.argv)?;
@@ -984,8 +992,8 @@ fn run_command_checks(
     Ok((failures, passed))
 }
 
-// The candidate is constructed or reopened only after checking its actual
-// Git diff against the baseline. Verification snapshots contain no Git metadata.
+// The host checks the frozen diff once against the private Git baseline.
+// The command verification directory itself has no Git metadata.
 fn candidate_diff_check(argv: &[String]) -> Option<super::carbon::OutputView> {
     (argv == ["git", "diff", "--check"]).then(|| super::carbon::OutputView {
         title: "git diff --check".into(),
@@ -1620,6 +1628,9 @@ fn archived_candidate(
         super::publish::released_candidate(storage, &worktree)?
     };
     let candidate = worktree.inspect_candidate(&commit, &scope, stop)?;
+    if worktree.whitespace_finding(&candidate, stop)?.is_some() {
+        return Err("candidate_diff_check");
+    }
     let directory = fs::private_directory(storage).map_err(|_| "orchestration_storage")?;
     let attempt = (0..=2)
         .rev()

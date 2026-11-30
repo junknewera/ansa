@@ -62,12 +62,16 @@ impl Default for Limits {
 pub(crate) type InspectWriter =
     Arc<dyn Fn(&str, &str, &Cancel) -> Result<(bool, Option<String>)> + Send + Sync>;
 
+pub(crate) type HelperReport =
+    Arc<dyn Fn(&str, &Cancel) -> Result<crate::protocol::json::Json> + Send + Sync>;
+
 /// Runtime-owned boundary for direct helpers that outlive their launch call.
 #[derive(Clone)]
 pub struct DelegateScope {
     pub(crate) active: tokio::sync::watch::Receiver<usize>,
     pub(crate) cancel: Arc<dyn Fn() + Send + Sync>,
     pub(crate) inspect_writer: InspectWriter,
+    pub(crate) report: HelperReport,
 }
 #[derive(Clone)]
 pub struct Options {

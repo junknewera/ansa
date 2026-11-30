@@ -141,12 +141,26 @@ async fn cancelled(stop: &Cancel) {
 
 // Only dial the endpoint here. The HTTP request and its body stay with the
 // caller until a connection is ready, including TLS and proxy negotiation.
+struct Progress {
+    attempt: u32,
+    generation: bool,
+    trace_responses: bool,
+}
+impl Progress {
+    fn retry(&mut self, stop: &Cancel, delay: Duration) {
+        if self.generation {
+            self.attempt += 1;
+            stop.request_retry(self.attempt, delay.as_millis() as u64);
+        }
+    }
+}
+
 async fn connect<C: Service<Uri>>(
     connector: &mut C,
     uri: &Uri,
     stop: &Cancel,
     retry: bool,
-    trace_responses: bool,
+    progress: &mut Progress,
 ) -> Result<C::Response> {
     if !retry {
         return connector
@@ -164,9 +178,10 @@ async fn connect<C: Service<Uri>>(
         let Some(delay) = delays.next() else {
             return Err("http_connect");
         };
+        progress.retry(stop, delay);
         tokio::time::sleep(delay).await;
         stop.check()?;
-        if trace_responses {
+        if progress.trace_responses {
             crate::benchmark_trace::connect_retry();
         }
     }
@@ -177,7 +192,7 @@ async fn acquire_channel(
     stop: &Cancel,
     reuse: Option<pool::Key>,
     retry_connect: bool,
-    trace_responses: bool,
+    progress: &mut Progress,
     body_limit: usize,
 ) -> Result<Channel> {
     if let Some(mut channel) = pool::checkout(reuse)
@@ -185,7 +200,7 @@ async fn acquire_channel(
     {
         return Ok(channel);
     }
-    let stream = connect(connector, uri, stop, retry_connect, trace_responses).await?;
+    let stream = connect(connector, uri, stop, retry_connect, progress).await?;
     let h2 = stream.connected().is_negotiated_h2();
     let wire = Arc::new(AtomicUsize::new(0));
     let stream = hyper_util::rt::TokioIo::new(Counted {
@@ -355,11 +370,12 @@ fn perform_route(
         let transfer = async {
           let mut attempt = 0;
           let mut force_fresh = false;
+          let trace_responses = matches!(policy.admission, StreamAdmission::SiwcResponses(_));
+          let mut progress = Progress { generation, trace_responses, attempt: 1 };
           loop {
             stop.check()?;
-            let trace_responses = matches!(policy.admission, StreamAdmission::SiwcResponses(_));
             let reuse = if force_fresh { None } else { policy.reuse };
-            let open = acquire_channel(&mut connector, &uri, stop, reuse, retry, trace_responses, request.body_limit);
+            let open = acquire_channel(&mut connector, &uri, stop, reuse, retry, &mut progress, request.body_limit);
             let mut channel = tokio::time::timeout(idle, open).await.map_err(|_| "http_timeout")??;
             let h2 = channel.h2();
             stop.check()?;
@@ -390,6 +406,7 @@ fn perform_route(
             };
             let mut reply = match sent {
                 Err("http_request_not_sent") if reuse.is_some() && retry => {
+                    progress.retry(stop, Duration::ZERO);
                     force_fresh = true;
                     continue;
                 }
@@ -464,6 +481,7 @@ fn perform_route(
             pool::checkin(policy.reuse, channel);
             if let Some(delay) = delay {
                 attempt += 1;
+                progress.retry(stop, delay);
                 tokio::time::sleep(delay).await;
                 continue;
             }

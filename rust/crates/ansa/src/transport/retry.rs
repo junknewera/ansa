@@ -23,12 +23,33 @@ pub(super) fn delay(
         4096,
     )
     .ok()?;
-    let error = body.field("error").ok()?;
-    let mut transient = false;
-    for code in ["code", "type"]
-        .into_iter()
-        .filter_map(|key| error.text_field(key).ok())
+    // OpenRouter also embeds errors in partially produced completions. A
+    // response/generation ID or output is not a pre-generation rejection.
+    if [
+        "id", "object", "choices", "output", "usage", "response", "type",
+    ]
+    .iter()
+    .any(|field| body.has(field))
     {
+        return None;
+    }
+    let error = body.field("error").ok()?;
+    if let Ok(code) = error.field("code")
+        && code.is_integer()
+        && code.index().ok()? != usize::from(status)
+    {
+        return None;
+    }
+    let mut transient = false;
+    let signals = [
+        error.text_field("code").ok(),
+        error.text_field("type").ok(),
+        error
+            .field("metadata")
+            .ok()
+            .and_then(|metadata| metadata.text_field("error_type").ok()),
+    ];
+    for code in signals.into_iter().flatten() {
         match (status, code) {
             (429, "rate_limit_exceeded" | "rate_limit_error" | "rate_limited")
             | (
@@ -36,6 +57,8 @@ pub(super) fn delay(
                 "overloaded_error"
                 | "overloaded"
                 | "server_overloaded"
+                | "provider_overloaded"
+                | "provider_unavailable"
                 | "model_overloaded"
                 | "service_unavailable",
             ) => transient = true,
@@ -90,10 +113,18 @@ mod tests {
             Some(Duration::from_secs(1))
         );
         assert_eq!(delay(503, &headers, overloaded, 2), None);
+        let openrouter =
+            br#"{"error":{"code":429,"metadata":{"error_type":"rate_limit_exceeded"}}}"#;
+        assert_eq!(
+            delay(429, &headers, openrouter, 0),
+            Some(Duration::from_millis(250))
+        );
         for body in [
             br#"{"error":{"code":"insufficient_quota", "type":"rate_limit_error"}}"#.as_slice(),
             br#"{"error":{"code":"insufficient_quota", "code":"rate_limit_exceeded"}}"#,
             br#"{"error":{"code":429}}"#,
+            br#"{"id":"gen-started","choices":[],"error":{"code":429,"metadata":{"error_type":"rate_limit_exceeded"}}}"#,
+            br#"{"error":{"code":402,"metadata":{"error_type":"rate_limit_exceeded"}}}"#,
         ] {
             assert_eq!(delay(429, &headers, body, 0), None);
         }

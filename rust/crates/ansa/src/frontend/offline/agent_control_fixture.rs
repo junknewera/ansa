@@ -47,6 +47,17 @@ pub(super) fn items(request: &Request, stop: &Cancel) -> Result<Option<Vec<Json>
         Ok(())
     };
     if parent {
+        if request.epoch.exact_state.text_field("purpose") == Ok("orchestration_chat") {
+            return Ok(Some(vec![message("WAIT_SIDE_REPLY")?]));
+        }
+        if request.input.iter().any(|item| {
+            item.text_field("content").is_ok_and(|text| {
+                text.starts_with("The following are host observations")
+                    && text.contains("FINISHED_FIRST")
+            })
+        }) {
+            return Ok(Some(vec![message("LEAD_INCORPORATED_FINISHED_FIRST")?]));
+        }
         if let Some(id) = request
             .input
             .iter()
@@ -89,7 +100,12 @@ pub(super) fn items(request: &Request, stop: &Cancel) -> Result<Option<Vec<Json>
                     Some("ASYNC_AGENT_EARLY_FINAL") => {
                         return Ok(Some(vec![message("LEAD_EARLY_FINAL")?]));
                     }
-                    Some("ASYNC_AGENT_FAILURE") => return Err("fixture_parent_failure"),
+                    Some("ASYNC_AGENT_FAILURE") if !cwd.join("finish-held-helper").exists() => {
+                        return Err("fixture_parent_failure");
+                    }
+                    Some("ASYNC_AGENT_FAILURE") => {
+                        return Ok(Some(vec![message("LEAD_EARLY_FINAL")?]));
+                    }
                     Some("ASYNC_AGENT_HOLD") => {
                         wait_until(&|| !cwd.join("hold-parent-response").exists())?;
                     }
@@ -141,23 +157,29 @@ pub(super) fn items(request: &Request, stop: &Cancel) -> Result<Option<Vec<Json>
     let guided = request.input.iter().any(|i| {
         i.text_field("role") == Ok("user") && i.text_field("content") == Ok("Read second.txt now.")
     });
-    let items = if outputs.is_empty() {
-        vec![message("CHECKING_FIRST")?, read("first.txt")?]
-    } else if !guided {
-        std::fs::write(&milestone, b"ready").map_err(|_| "fixture_marker")?;
-        wait_until(&|| !cwd.join("hold-child-response").exists())?;
-        // An admitted clarification must take effect before this proposed repeat read.
-        vec![read("first.txt")?]
-    } else if outputs
-        .last()
-        .is_some_and(|o| o["content"] == "SECOND_CONTENT\n")
-    {
-        vec![message(
-            &json!({"status":"completed","summary":"SECOND_CONTENT_CONFIRMED","findings":[]})
-                .to_string(),
-        )?]
-    } else {
-        vec![read("second.txt")?]
-    };
+    let items =
+        if outputs.is_empty() {
+            vec![message("CHECKING_FIRST")?, read("first.txt")?]
+        } else if !guided {
+            std::fs::write(&milestone, b"ready").map_err(|_| "fixture_marker")?;
+            wait_until(&|| !cwd.join("hold-child-response").exists())?;
+            if cwd.join("finish-held-helper").exists() {
+                return Ok(Some(vec![message(&json!({
+                "status":"completed","summary":"FINISHED_FIRST","findings":["read first.txt"],
+            }).to_string())?]));
+            }
+            // An admitted clarification must take effect before this proposed repeat read.
+            vec![read("first.txt")?]
+        } else if outputs
+            .last()
+            .is_some_and(|o| o["content"] == "SECOND_CONTENT\n")
+        {
+            vec![message(
+                &json!({"status":"completed","summary":"SECOND_CONTENT_CONFIRMED","findings":[]})
+                    .to_string(),
+            )?]
+        } else {
+            vec![read("second.txt")?]
+        };
     Ok(Some(items))
 }

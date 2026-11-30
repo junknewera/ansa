@@ -121,6 +121,8 @@ pub(crate) struct Owner {
     provider: Option<Identity>,
     provider_activity: Option<watch::Receiver<Option<crate::auth::RequestTiming>>>,
     sent_followups: std::collections::BTreeSet<String>,
+    announced_retry: u32,
+    announced_attempt: u32,
     side_reply: Option<CommandId>,
     side_cursor: usize,
     tool: Option<(Identity, ToolTask)>,
@@ -218,6 +220,8 @@ impl Owner {
             provider: None,
             provider_activity: None,
             sent_followups: Default::default(),
+            announced_attempt: 0,
+            announced_retry: 0,
             side_reply: None,
             side_cursor: 0,
             tool: None,
@@ -866,12 +870,27 @@ impl Owner {
         Ok(())
     }
     fn observe_provider_send(&mut self) {
-        let confirmed = self.provider_activity.as_mut().is_some_and(|activity| {
-            activity
-                .borrow_and_update()
-                .is_some_and(|timing| timing.sent)
-        });
-        if !confirmed {
+        let Some(timing) = self
+            .provider_activity
+            .as_mut()
+            .and_then(|activity| *activity.borrow_and_update())
+        else {
+            return;
+        };
+        let attempt = timing.retry.map_or(1, |(attempt, _)| attempt);
+        if let Some((attempt, delay_ms)) = timing.retry
+            && attempt > self.announced_retry
+        {
+            self.announced_retry = attempt;
+            self.emit(EventPayload::ProviderRetry { attempt, delay_ms });
+        }
+        if !timing.waiting_to_retry && attempt > self.announced_attempt {
+            self.announced_attempt = attempt;
+            if attempt > 1 {
+                self.emit(EventPayload::ProviderAttempt { attempt });
+            }
+        }
+        if !timing.sent {
             return;
         }
         let target = self.request();
@@ -911,6 +930,8 @@ impl Owner {
         };
         let stop = if matches!(task, ProviderTask::Generate) {
             let (stop, activity) = self.turn_stop.observe_request();
+            self.announced_retry = 0;
+            self.announced_attempt = 0;
             self.provider_activity = Some(activity);
             stop
         } else {
@@ -1691,18 +1712,10 @@ impl Owner {
         if !self.initialized || self.storing.is_some() {
             return Ok(());
         }
-        // A terminal parent transition closes its dispatch scope. The child owner records any
-        // in-flight effects and settles before the parent advertises completion or a new turn.
+        // Only explicit cancellation, shutdown or loss of durable storage closes
+        // the helper scope. A provider pause belongs to the lead's request.
         if self.active_delegates()
-            && (self.cancelling.is_some()
-                || self.pending_pause.is_some()
-                || self.shutting_down
-                || self.storage_failed
-                || self.state.turn.as_ref().is_some_and(|turn| {
-                    turn.stage == "final"
-                        && self.state.pending_followups().next().is_none()
-                        && self.new_followups.is_empty()
-                }))
+            && (self.cancelling.is_some() || self.shutting_down || self.storage_failed)
         {
             if let Some(scope) = &self.options.delegate_scope {
                 (scope.cancel)();
@@ -1892,7 +1905,9 @@ impl Owner {
             && self.auth.is_none()
             && self.tool.as_ref().is_some_and(|(_, task)| *task == ToolTask::Execute)
             && self.state.turn.as_ref().is_some_and(|turn| turn.receipt.mode.leads()
-                && turn.intent.as_ref().is_some_and(|intent| intent.name == crate::tools::delegation::NAME
+                && turn.intent.as_ref().is_some_and(|intent| (intent.name == crate::tools::delegation::NAME
+                    || intent.name == crate::tools::delegation::STATUS
+                        && intent.arguments.field("wait").and_then(Json::boolean) == Ok(true))
                     && self.activity.iter().any(|item| matches!(item, Activity::Started(started) if started.operation.0 == intent.operation))))
             && let Some((index, message)) = self.state.followups.iter().enumerate().skip(self.side_cursor)
                 .find(|(_, m)| m.state == "queued")
@@ -2143,7 +2158,14 @@ impl Owner {
                 }
             }
             "final" => {
-                if self.state.agent_writes.iter().next().is_some() {
+                if self.active_delegates() {
+                    self.phase = "waiting_for_helpers".into();
+                    return Ok(());
+                }
+                if !current.unread_helpers.is_empty()
+                    || self.state.agent_writes.iter().next().is_some()
+                {
+                    let unread_helpers = current.unread_helpers.clone();
                     let identity = self.identity()?;
                     workers
                         .tool
@@ -2152,6 +2174,7 @@ impl Owner {
                         .try_send(ToolJob::CheckFinal {
                             identity: identity.clone(),
                             writers: self.state.agent_writes.clone(),
+                            unread_helpers,
                             stop: self.turn_stop.clone(),
                         })
                         .map_err(|_| "tool_queue_full")?;
@@ -2653,7 +2676,7 @@ impl Owner {
                 let task = *task;
                 self.tool = None;
                 match result {
-                    Ok(ToolValue::FinalChecked(blocked)) => {
+                    Ok(ToolValue::FinalChecked(blocked, reports)) => {
                         if self.can_act()
                             && self
                                 .state
@@ -2685,6 +2708,14 @@ impl Owner {
                                 } else {
                                     self.pause("agent_still_writing");
                                 }
+                            } else if !reports.is_empty() {
+                                self.finish_preview("discarded", false);
+                                self.record(
+                                    workers,
+                                    Kind::Continued,
+                                    "helper_reports",
+                                    vec![("reports", Json::array(reports)?)],
+                                )?;
                             } else {
                                 self.phase = "finishing".into();
                                 self.record(workers, Kind::Done, "done", vec![])?;

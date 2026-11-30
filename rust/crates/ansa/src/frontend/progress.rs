@@ -255,13 +255,29 @@ impl Progress {
             Self::phase(view, preview)
         };
         if let Some(timing) = view.provider_activity.as_ref().and_then(|a| *a.0.borrow()) {
+            if let Some((attempt, delay)) = timing.retry
+                && timing.waiting_to_retry
+            {
+                return format!(
+                    "Retrying provider · attempt {attempt} in {} ms",
+                    delay.saturating_sub(
+                        now.saturating_duration_since(timing.last_event).as_millis() as u64
+                    )
+                );
+            }
+            let attempt = timing
+                .retry
+                .map(|(attempt, _)| format!(" · attempt {attempt}"))
+                .unwrap_or_default();
             let request = now.saturating_duration_since(timing.dispatched).as_secs();
             let quiet = now.saturating_duration_since(timing.last_event).as_secs();
             let turn = self
                 .elapsed()
                 .map(|total| format!(" · turn {total}"))
                 .unwrap_or_default();
-            return format!("{phase} · {request} s this request · last event {quiet} s ago{turn}");
+            return format!(
+                "{phase} · {request} s this request{attempt} · last event {quiet} s ago{turn}"
+            );
         }
         self.clock.as_ref().map_or_else(
             || phase.to_owned(),

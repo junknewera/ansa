@@ -25,6 +25,8 @@ pub struct RequestTiming {
     pub dispatched: Instant,
     pub last_event: Instant,
     pub sent: bool,
+    pub retry: Option<(u32, u64)>,
+    pub waiting_to_retry: bool,
 }
 /// Cancellation and optional transport observations for one generation attempt.
 #[derive(Clone, Default)]
@@ -53,11 +55,33 @@ impl Cancel {
     pub fn request_dispatched(&self) {
         if let Some(request) = &self.0.request {
             let now = Instant::now();
-            request.send_replace(Some(RequestTiming {
-                dispatched: now,
-                last_event: now,
-                sent: false,
-            }));
+            request.send_modify(|state| {
+                let previous = *state;
+                *state = Some(RequestTiming {
+                    dispatched: now,
+                    last_event: now,
+                    sent: previous.is_some_and(|r| r.sent),
+                    retry: previous.and_then(|r| r.retry),
+                    waiting_to_retry: false,
+                });
+            });
+        }
+    }
+    pub fn request_retry(&self, attempt: u32, delay_ms: u64) {
+        if let Some(request) = &self.0.request {
+            let now = Instant::now();
+            request.send_modify(|state| {
+                let timing = state.get_or_insert(RequestTiming {
+                    dispatched: now,
+                    last_event: now,
+                    sent: false,
+                    retry: None,
+                    waiting_to_retry: false,
+                });
+                timing.retry = Some((attempt, delay_ms));
+                timing.last_event = now;
+                timing.waiting_to_retry = true;
+            });
         }
     }
     pub fn request_sent(&self) {

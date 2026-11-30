@@ -506,13 +506,13 @@ pub(crate) fn read(
                     paused = false;
                     summary.status = SummaryStatus::Interrupted;
                 }
-                "tool_batch_rejected" | "active_context_reduced" => {
-                    // The canonical reducer checked the call identity and the empty batch prefix.
+                "tool_batch_rejected" | "active_context_reduced" | "helper_reports" => {
+                    // The canonical reducer validated the continuation and built its request.
                     expected = Some(
                         canonical
                             .as_ref()
                             .and_then(|state| state.turn.as_ref())
-                            .ok_or("session_tool_rejection")?
+                            .ok_or("session_continuation")?
                             .next
                             .clone(),
                     );

@@ -450,10 +450,25 @@ fn loopback_generation(
     uri: &Uri,
     stop: &Cancel,
     idle: Duration,
+    sink: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    loopback_request(
+        uri,
+        &Json::parse(r#"{"stream":true,"store":false}"#)?,
+        stop,
+        idle,
+        sink,
+    )
+}
+
+fn loopback_request(
+    uri: &Uri,
+    value: &Json,
+    stop: &Cancel,
+    idle: Duration,
     mut sink: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let value = Json::parse(r#"{"stream":true,"store":false}"#)?;
-    let req = responses_request(&value, &Secret::new("synthetic".into()));
+    let req = responses_request(value, &Secret::new("synthetic".into()));
     let mut roots = rustls::RootCertStore::empty();
     if uri.scheme_str() == Some("https") {
         roots
@@ -478,7 +493,7 @@ fn loopback_generation(
         None,
         RoutePolicy {
             local_only: true,
-            admission: StreamAdmission::SiwcResponses(&value),
+            admission: StreamAdmission::SiwcResponses(value),
             mcp: None,
             reuse: Some(pool::key(&req, uri, 0, None)),
             idle,
@@ -672,4 +687,109 @@ fn two_generations_reuse_one_http2_tls_handshake() {
     );
     drop(pool::checkout(Some(pool::key(&req, &uri, 0, None))));
     peer.join().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn typed_rejection_reports_retry_then_attempt_on_the_same_jsonl_turn() {
+    use crate::runtime::{
+        AgentMode, CommandPayload, EventPayload, Limits, Runtime, RuntimeCommand, RuntimeOptions,
+        Submit,
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let limited = br#"{"error":{"type":"rate_limit_error"}}"#.as_slice();
+        let success = std::fs::read(protocol_fixture("round2.sse")).unwrap();
+        for (headers, body) in [
+            ("429 Slow down\r\nContent-Type: application/json", limited),
+            (
+                "200 OK\r\nContent-Type: text/event-stream",
+                success.as_slice(),
+            ),
+        ] {
+            consume_request(&mut socket);
+            write!(
+                socket,
+                "HTTP/1.1 {headers}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(body).unwrap();
+        }
+    });
+    let tools = app::pure_tools().unwrap();
+    let request = ModelRequest::new(
+        app::binding(),
+        Epoch {
+            id: "epoch".into(),
+            instructions: "Answer briefly.".into(),
+            exact_state: Json::parse("{}").unwrap(),
+        },
+        tools.advertisement().clone(),
+        vec![],
+    )
+    .unwrap();
+    let mut runtime = Runtime::new(
+        "probe".into(),
+        request,
+        tools,
+        Arc::new(move |request, stop, _| {
+            let mut stream =
+                ResponseStream::new_with_callbacks(request.clone(), Default::default(), None, None);
+            loopback_request(
+                &uri,
+                &request.json()?,
+                stop,
+                Duration::from_secs(2),
+                |data| stream.feed(data),
+            )?;
+            stream.finish()
+        }),
+        Limits::default(),
+        RuntimeOptions::default(),
+    )
+    .unwrap();
+    runtime.ready().await.unwrap();
+    runtime
+        .post(RuntimeCommand {
+            schema_version: 1,
+            session: "probe".into(),
+            turn: "turn".into(),
+            incarnation: runtime.handle().incarnation().clone(),
+            command: "submit".into(),
+            payload: CommandPayload::Submit(Submit {
+                text: "Complete this turn".into(),
+                mode: AgentMode::Basic,
+            }),
+        })
+        .await
+        .unwrap();
+    runtime.close_input();
+    let mut timeline = Vec::new();
+    let mut completed = false;
+    while let Some(event) = runtime.next_event().await {
+        let wire = crate::frontend::jsonl::encode(&event);
+        if matches!(
+            wire.text_field("type"),
+            Ok("provider_retry" | "provider_attempt")
+        ) {
+            assert_eq!(wire.text_field("turn"), Ok("turn"));
+            assert_eq!(wire.usize_field("attempt"), Ok(2));
+            timeline.push(wire.text_field("type").unwrap().to_owned());
+            if timeline.len() == 1 {
+                assert_eq!(wire.usize_field("delay_ms"), Ok(250));
+            }
+        }
+        if let EventPayload::FrontendSnapshot(view) = event.payload {
+            assert_ne!(view.state, "paused");
+            completed |= view.state == "completed";
+        }
+    }
+    runtime.join().await.unwrap();
+    peer.join().unwrap();
+    assert!(completed);
+    assert_eq!(timeline, ["provider_retry", "provider_attempt"]);
 }

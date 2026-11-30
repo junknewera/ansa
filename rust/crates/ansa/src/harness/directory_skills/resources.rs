@@ -85,46 +85,52 @@ pub(super) fn pin(store: &File, folder: &File, owner: u32) -> Result<Option<Stri
         false,
     )
     .map_err(|_| "skill_resource_scan")?;
-    let mut pending = vec![(String::new(), root)];
-    while let Some((prefix, mut directory)) = pending.pop() {
-        let before = directory.metadata().map_err(|_| "skill_resource_scan")?;
-        while let Some(entry) = directory.next() {
-            let entry = entry.map_err(|_| "skill_resource_scan")?;
-            let Some(name) = entry.name.to_str() else {
-                continue;
-            };
-            let path = if prefix.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if path == "SKILL.md" || !valid_path(&path) || entry.symlink {
-                continue;
+    let stamp = |dir: &fs::DirectoryEntries| {
+        dir.metadata()
+            .map(|m| (m.ctime(), m.ctime_nsec()))
+            .map_err(|_| "skill_resource_scan")
+    };
+    let mut stack = vec![(String::new(), stamp(&root)?, root)];
+    while let Some((prefix, before, directory)) = stack.last_mut() {
+        let Some(entry) = directory.next() else {
+            if *before != stamp(directory)? {
+                return Err("skill_source_changed");
             }
-            if entry.directory {
-                let child = directory
-                    .open_child(&entry.name)
-                    .map_err(|_| "skill_resource_directory")?;
-                let meta = child.metadata().map_err(|_| "skill_resource_directory")?;
-                if meta.uid() == owner && meta.mode() & 0o022 == 0 {
-                    pending.push((path, child));
-                }
-            } else if entry.regular {
-                let file = directory
-                    .open_regular(&entry.name)
-                    .map_err(|_| "skill_resource_file")?;
-                let meta = file.metadata().map_err(|_| "skill_resource_file")?;
-                if meta.uid() == owner && meta.mode() & 0o022 == 0 {
-                    index.insert(
-                        path,
-                        pin_file(store, file).map_err(|_| "skill_resource_publish")?,
-                    );
-                }
-            }
+            stack.pop();
+            continue;
+        };
+        let entry = entry.map_err(|_| "skill_resource_scan")?;
+        let Some(name) = entry.name.to_str() else {
+            continue;
+        };
+        let path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if path == "SKILL.md" || !valid_path(&path) || entry.symlink {
+            continue;
         }
-        let after = directory.metadata().map_err(|_| "skill_resource_scan")?;
-        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
-            return Err("skill_source_changed");
+        if entry.directory {
+            let child = directory
+                .open_child(&entry.name)
+                .map_err(|_| "skill_resource_directory")?;
+            let meta = child.metadata().map_err(|_| "skill_resource_directory")?;
+            if meta.uid() == owner && meta.mode() & 0o022 == 0 {
+                stack.push((path, (meta.ctime(), meta.ctime_nsec()), child));
+            }
+        } else if entry.regular
+            && let Some(file) = directory
+                .try_open_regular(&entry.name)
+                .map_err(|_| "skill_resource_file")?
+        {
+            let meta = file.metadata().map_err(|_| "skill_resource_file")?;
+            if meta.uid() == owner && meta.mode() & 0o022 == 0 {
+                index.insert(
+                    path,
+                    pin_file(store, file).map_err(|_| "skill_resource_publish")?,
+                );
+            }
         }
     }
     if index.is_empty() {
