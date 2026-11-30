@@ -194,7 +194,7 @@ fn scan(
             };
             match kind {
                 "accepted" => add("User", &turn.receipt.text),
-                "side_reply" => {
+                "side_reply" | "terminal_status" => {
                     let id = event.text_field("command")?;
                     let message = state
                         .followups
@@ -202,8 +202,12 @@ fn scan(
                         .find(|m| m.command.0 == id)
                         .ok_or("session_side_reply")?;
                     add("User", &message.text);
-                    let response = codec_v1::load_response(event.field("response")?)?;
-                    add("Assistant", &codec_v1::response_text(&response)?);
+                    if kind == "terminal_status" {
+                        add("Assistant", event.text_field("text")?)
+                    } else {
+                        let response = codec_v1::load_response(event.field("response")?)?;
+                        add("Assistant", &codec_v1::response_text(&response)?);
+                    }
                 }
                 "steered" => {
                     for text in unanswered {

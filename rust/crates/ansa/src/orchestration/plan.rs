@@ -9,7 +9,7 @@ use std::{
 type Result<T> = std::result::Result<T, &'static str>;
 
 const PLAN_STEPS: usize = 16;
-const ACTIVE_CHILDREN: usize = 2;
+pub(crate) const ACTIVE_CHILDREN: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -506,7 +506,7 @@ fn dependencies_succeeded(step: &Step, progress: &BTreeMap<String, Progress>) ->
         .all(|dependency| progress.get(dependency) == Some(&Progress::Succeeded))
 }
 
-fn compatible(first: &Step, second: &Step) -> bool {
+pub(crate) fn compatible(first: &Step, second: &Step) -> bool {
     match (first.access, second.access) {
         (Access::Read, Access::Read) => true,
         (Access::Write, Access::Write) => false,

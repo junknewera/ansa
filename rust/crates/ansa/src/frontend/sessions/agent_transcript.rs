@@ -15,9 +15,10 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(in crate::frontend) struct AgentArchive {
-    tail: (String, ansa_linux::journal::ReadIdentity),
+    parts: Vec<(String, ansa_linux::journal::ReadIdentity)>,
     timeline: Arc<crate::session::timeline::Timeline>,
     structured: bool,
+    pub(super) assignment: Option<Arc<crate::runtime::AssignmentView>>,
 }
 
 pub(in crate::frontend) struct AgentTranscript {
@@ -38,20 +39,36 @@ impl Factory {
         previous: Option<&AgentArchive>,
         stop: &Cancel,
     ) -> Result<Option<AgentTranscript>> {
+        Ok(self
+            .agent_archive(id, parent, previous, stop)?
+            .map(|archive| archive.page(query)))
+    }
+
+    pub(super) fn agent_archive(
+        &self,
+        id: &str,
+        parent: &str,
+        previous: Option<&AgentArchive>,
+        stop: &Cancel,
+    ) -> Result<Option<AgentArchive>> {
         use ansa_linux::journal::{ReadIdentity, ReadOnly};
         let selected = self.search_catalog()?.explicit(id)?;
         let journal = ReadOnly::open(&selected.directory).map_err(|_| "journal_directory_open")?;
         let parts = journal.names().map_err(|_| "journal_parts_limit")?;
-        let name = parts
-            .last()
-            .and_then(|name| name.to_str())
-            .ok_or("session_missing_init")?;
-        let part = journal.part(name).map_err(|_| "journal_part_open")?;
-        let tail = (
-            name.to_owned(),
-            ReadIdentity::capture(&part).map_err(|_| "journal_part_metadata")?,
-        );
-        if previous.is_some_and(|archive| archive.tail == tail) {
+        let mut identities = Vec::with_capacity(parts.len());
+        let mut bytes = 0;
+        for name in parts {
+            stop.check()?;
+            let name = name.into_string().map_err(|_| "journal_part_sequence")?;
+            let part = journal.part(&name).map_err(|_| "journal_part_open")?;
+            let identity = ReadIdentity::capture(&part).map_err(|_| "journal_part_metadata")?;
+            bytes = usize::try_from(identity.size())
+                .ok()
+                .and_then(|n| n.checked_add(bytes))
+                .ok_or("journal_part_type")?;
+            identities.push((name, identity));
+        }
+        if previous.is_some_and(|archive| archive.parts == identities) {
             return Ok(None);
         }
         let compiled = crate::tools::files::summary_catalog(&self.settings)?;
@@ -59,7 +76,7 @@ impl Factory {
         let mut structured = false;
         inspect_read_only(
             &selected.directory,
-            &mut (64 * 1024 * 1024),
+            &mut bytes,
             || stop.check(),
             |event| {
                 if state.is_none() {
@@ -93,17 +110,79 @@ impl Factory {
             },
         )?;
         let state = state.ok_or("session_missing_init")?;
-        Ok(Some(
-            AgentArchive {
-                timeline: state.timeline,
-                structured,
-                tail,
-            }
-            .page(query),
-        ))
+        let assignment = match crate::runtime::AssignmentView::from_state(&state) {
+            Ok(view) => Some(Arc::new(view)),
+            Err("agent_assignment_not_found") => None,
+            Err(code) => return Err(code),
+        };
+        Ok(Some(AgentArchive {
+            timeline: state.timeline,
+            structured,
+            parts: identities,
+            assignment,
+        }))
     }
 }
 
+impl crate::runtime::AssignmentView {
+    pub(super) fn status_outcome(
+        &self,
+        id: &str,
+        cursor: usize,
+        live: bool,
+    ) -> Result<crate::tools::registry::Outcome> {
+        if self.writable
+            && let Some(operation) = &self.unknown_operation
+        {
+            return Ok(crate::session::agent_writes::unknown_outcome(
+                id,
+                self.origin_operation.as_deref().unwrap_or_default(),
+                operation,
+                true,
+            ));
+        }
+        Ok(crate::tools::registry::Outcome::succeeded(
+            self.observation(id, cursor, live)?.to_string(),
+        ))
+    }
+
+    pub(super) fn observation(
+        &self,
+        id: &str,
+        cursor: usize,
+        live: bool,
+    ) -> Result<serde_json::Value> {
+        // The same page and cursor as the inspector let the lead read every public update.
+        let page = self.timeline.page(GetTranscript {
+            before: cursor,
+            limit: 16,
+            forward: true,
+        });
+        let mut updates = Vec::new();
+        for entry in &page.entries {
+            if let Some(tool) = &entry.tool {
+                if matches!(tool.phase, ToolPhase::Finished { .. }) && !tool.continued {
+                    updates.push(serde_json::json!({"tool":tool.name,"state":tool_state(tool.phase),
+                        "output":entry.text.get(tool.content_start..).unwrap_or_default().chars().take(200).collect::<String>()}));
+                }
+            } else if matches!(entry.role.as_str(), "assistant" | "reasoning") {
+                updates.push(serde_json::json!({"role":entry.role,"text":entry.text.chars().take(400).collect::<String>()}));
+            }
+        }
+        Ok(
+            serde_json::json!({"agent_id":id,"state":self.state,"active":live,"unknown_operation":self.unknown_operation,"updates":updates,
+            "next_cursor":page.end,"more":page.end < page.total,"report":self.report,
+            "clarifications": self.followups.iter().rev().take(16).map(|f| serde_json::json!({"command":f.command.0,"state":f.state})).collect::<Vec<_>>()}),
+        )
+    }
+
+    pub(super) fn delivery(&self, command: &crate::runtime::CommandId) -> Option<&str> {
+        self.followups
+            .iter()
+            .find(|message| &message.command == command)
+            .map(|message| message.state.as_str())
+    }
+}
 impl AgentArchive {
     pub(in crate::frontend) fn page(&self, query: GetTranscript) -> AgentTranscript {
         let page = self.timeline.page(query);
@@ -127,7 +206,7 @@ impl AgentArchive {
                         "read_file" => ("Read", true),
                         "list_directory" => ("List", true),
                         "search_files" => ("Search", true),
-                        "edit_file" => ("Edit", true),
+                        "edit_file" | "edit_file_batch" => ("Edit", true),
                         "git_snapshot" => ("Git snapshot", false),
                         "run_command" => ("Command", false),
                         name => (name, false),
@@ -298,10 +377,11 @@ mod tests {
             Timeline::load(&Json::parse(&serde_json::to_string(&rows).unwrap()).unwrap()).unwrap();
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         let archive = AgentArchive {
-            tail: (
+            assignment: None,
+            parts: vec![(
                 "test".into(),
                 ansa_linux::journal::ReadIdentity::capture(&file).unwrap(),
-            ),
+            )],
             timeline: Arc::new(timeline),
             structured: false,
         };
@@ -334,4 +414,26 @@ mod tests {
                 && !second.contains("first")
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn archived_writer_with_an_unresolved_edit_returns_an_unknown_status_outcome() {
+    let view = crate::runtime::AssignmentView {
+        timeline: Default::default(),
+        state: "cancelled".into(),
+        report: None,
+        writable: true,
+        unknown_operation: Some("child:op:1".into()),
+        origin_operation: Some("parent:op:1".into()),
+        followups: vec![],
+    };
+    let outcome = view.status_outcome("child", 0, false).unwrap();
+    assert_eq!(
+        (outcome.execution(), outcome.effects()),
+        (Execution::Failed, Effects::Unknown)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(outcome.output()).unwrap();
+    assert_eq!(receipt["unknown_operation"], "child:op:1");
+    assert_eq!(receipt["origin_operation"], "parent:op:1");
 }

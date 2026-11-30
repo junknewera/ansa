@@ -641,6 +641,7 @@ fn attributes(cell: &vt100::Cell) -> String {
 /// All terminal strings are discarded before reaching the VT parser. Only our
 /// exact prompt marker is consumed; even an unterminated OSC/DCS stays bounded.
 pub(crate) struct EscapeFilter {
+    keep_sgr: bool,
     state: FilterState,
     osc: Vec<u8>,
     escape: Vec<u8>,
@@ -658,6 +659,7 @@ enum FilterState {
 impl EscapeFilter {
     pub(crate) fn new(marker: Vec<u8>) -> Self {
         Self {
+            keep_sgr: true,
             state: FilterState::Ground,
             osc: Vec::new(),
             escape: Vec::new(),
@@ -666,6 +668,15 @@ impl EscapeFilter {
             prompt: None,
         }
     }
+    /// The attached shell reserves VT colors for trusted command annotations.
+    /// Captures and terminal_read continue to expose the original plain text.
+    pub(crate) fn plain_output() -> Self {
+        Self {
+            keep_sgr: false,
+            ..Self::new(Vec::new())
+        }
+    }
+
     pub(crate) fn process(
         &mut self,
         bytes: &[u8],
@@ -758,7 +769,10 @@ impl EscapeFilter {
                                 n.checked_mul(10)?.checked_add(u32::from(b - b'0'))
                             })
                             .unwrap_or(u32::MAX);
-                        if !ignored && (byte != b'b' || count <= 1024) {
+                        if !ignored
+                            && (byte != b'm' || self.keep_sgr)
+                            && (byte != b'b' || count <= 1024)
+                        {
                             parser.process(&self.csi);
                         }
                         self.state = FilterState::Ground;

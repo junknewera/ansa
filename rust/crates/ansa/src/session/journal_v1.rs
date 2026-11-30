@@ -112,43 +112,55 @@ pub(super) fn inspect_records_read_only(
         let size = usize::try_from(identity.size()).map_err(|_| "journal_summary_limit")?;
         need(size <= *budget, "journal_summary_limit")?;
         *budget -= size;
-        let mut bytes = Vec::with_capacity(size.min(65536));
+        // Consume only the captured file extent and retain at most one canonical frame.
+        // The final identities below reject appends and in-place replacement during replay.
+        let mut remaining = size;
+        let mut part_hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut reader = std::io::BufReader::new((&mut file).take(size as u64));
         let mut chunk = [0; 65536];
-        while bytes.len() < size {
-            check()?;
-            let remaining = (size - bytes.len()).min(chunk.len());
-            let read = file
-                .read(&mut chunk[..remaining])
-                .map_err(|_| "journal_read")?;
-            need(read != 0, "journal_write_conflict")?;
-            bytes.extend_from_slice(&chunk[..read]);
-        }
+        let mut take = |count: usize| -> Result<Vec<u8>> {
+            let count = count.min(remaining);
+            let mut out = Vec::with_capacity(count.min(65536));
+            while out.len() < count {
+                check()?;
+                let limit = (count - out.len()).min(chunk.len());
+                let n = reader
+                    .read(&mut chunk[..limit])
+                    .map_err(|_| "journal_read")?;
+                need(n != 0, "journal_write_conflict")?;
+                part_hash.update(&chunk[..n]);
+                out.extend_from_slice(&chunk[..n]);
+            }
+            remaining -= count;
+            Ok(out)
+        };
         let expected = header(index, &previous_part);
-        let actual = &bytes[..bytes.len().min(expected.len())];
+        let actual = take(expected.len())?;
         need(
-            expected.as_bytes().starts_with(actual),
+            expected.as_bytes().starts_with(&actual),
             "journal_part_header",
         )?;
-        let mut offset = expected.len();
-        let mut torn = bytes.len() < expected.len();
-        while !torn && offset < bytes.len() {
+        let mut torn = actual.len() != expected.len();
+        while !torn {
             check()?;
-            if bytes.len() - offset < 83 {
+            let frame = take(83)?;
+            if frame.is_empty() {
+                break;
+            }
+            if frame.len() < 83 {
                 torn = true;
                 break;
             }
-            let frame = &bytes[offset..offset + 83];
-            let length = frame_length(frame)?;
-            offset += 83;
-            if bytes.len() - offset < length {
+            let length = frame_length(&frame)?;
+            let body = take(length)?;
+            if body.len() != length {
                 torn = true;
                 break;
             }
-            let body = &bytes[offset..offset + length];
-            let hash = sha256(body);
+            let hash = sha256(&body);
             need(hash.as_bytes() == &frame[18..82], "journal_checksum")?;
             let envelope = Json::parse_with_limits(
-                std::str::from_utf8(body).map_err(|_| "json_invalid")?,
+                std::str::from_utf8(&body).map_err(|_| "json_invalid")?,
                 MAX_RECORD,
                 64,
                 131072,
@@ -162,10 +174,14 @@ pub(super) fn inspect_records_read_only(
             )?;
             replay(sequence, &hash, envelope.field("event")?)?;
             previous_record = hash;
-            offset += length;
         }
         need(!torn || index + 1 < names.len(), "journal_incomplete")?;
-        previous_part = sha256(&bytes);
+        previous_part = part_hash
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         need(
             files
                 .unchanged(filename, &file, &identity)

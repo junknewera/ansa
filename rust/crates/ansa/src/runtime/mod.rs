@@ -59,8 +59,19 @@ impl Default for Limits {
         }
     }
 }
+pub(crate) type InspectWriter =
+    Arc<dyn Fn(&str, &str, &Cancel) -> Result<(bool, Option<String>)> + Send + Sync>;
+
+/// Runtime-owned boundary for direct helpers that outlive their launch call.
+#[derive(Clone)]
+pub struct DelegateScope {
+    pub(crate) active: tokio::sync::watch::Receiver<usize>,
+    pub(crate) cancel: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) inspect_writer: InspectWriter,
+}
 #[derive(Clone)]
 pub struct Options {
+    pub delegate_scope: Option<DelegateScope>,
     pub delegate: Option<crate::tools::delegation::Delegate>,
     pub fork_seed: Option<crate::session::state::ForkSeed>,
     pub check_request: CheckRequest,
@@ -83,6 +94,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             delegate: None,
+            delegate_scope: None,
             fork_seed: None,
             check_request: Arc::new(|_, _, _| Ok(())),
             select_generation: Arc::new(|_, _| Err("generation_selection_unavailable")),
@@ -111,6 +123,60 @@ pub enum PostStatus {
     Duplicate,
     CommandIdLimit,
     CommandConflict,
+}
+
+/// Snapshot of an acknowledged direct assignment. Timeline storage is persistent and shared.
+pub(crate) struct AssignmentView {
+    pub(crate) timeline: Arc<crate::session::timeline::Timeline>,
+    pub(crate) state: String,
+    pub(crate) report: Option<crate::provider::structured::ChildResult>,
+    pub(crate) unknown_operation: Option<String>,
+    pub(crate) origin_operation: Option<String>,
+    pub(crate) writable: bool,
+    pub(crate) followups: Vec<Arc<Followup>>,
+}
+impl AssignmentView {
+    pub(crate) fn from_state(state: &crate::session::state::State) -> Result<Self> {
+        let turn = state
+            .turn
+            .as_ref()
+            .filter(|turn| {
+                turn.receipt.command.0 == "assignment"
+                    && turn.receipt.turn.0 == "task"
+                    && state.configuration.final_format()
+                        == Some(crate::provider::structured::FinalFormat::ChildResult)
+            })
+            .ok_or("agent_assignment_not_found")?;
+        let report = if turn.stage == "completed" {
+            turn.response
+                .as_ref()
+                .map(|response| response.child_result())
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Self {
+            timeline: state.timeline.clone(),
+            state: turn.receipt.state.clone(),
+            report,
+            writable: !state
+                .configuration
+                .epoch
+                .exact_state
+                .field("orchestration_writes")?
+                .elements()?
+                .is_empty(),
+            origin_operation: state
+                .configuration
+                .epoch
+                .exact_state
+                .text_field("orchestration_origin_operation")
+                .ok()
+                .map(str::to_owned),
+            unknown_operation: state.unknown_operation().map(str::to_owned),
+            followups: state.followups.clone(),
+        })
+    }
 }
 
 /// Result of inspecting an exact child Submit through the native owner.

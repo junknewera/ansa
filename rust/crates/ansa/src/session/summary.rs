@@ -287,7 +287,7 @@ pub(crate) fn read(
                 "session_turn_identity",
             )?;
             match kind {
-                "side_reply" => {} // The canonical reducer checked this answer above.
+                "side_reply" | "terminal_status" => {} // The canonical reducer checked this answer above.
                 "response" => {
                     need(
                         stage == Stage::Generating && !paused && outstanding.is_none(),
@@ -358,6 +358,7 @@ pub(crate) fn read(
                         "session_diagnostic",
                     )?;
                     paused = true;
+                    unknown_effect |= event.has("agent_write");
                     summary.status = if unknown_effect {
                         SummaryStatus::Unknown
                     } else {

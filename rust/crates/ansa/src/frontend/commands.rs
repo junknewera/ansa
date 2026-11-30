@@ -42,6 +42,10 @@ const COMMANDS: &[Command] = &[
         description: "Browse files, diffs, and the project terminal",
     },
     Command {
+        name: "/steer",
+        description: "Send a clarification to a running helper: /steer ID message",
+    },
+    Command {
         name: "/agents",
         description: "View agents in this conversation",
     },
@@ -71,7 +75,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/skills",
-        description: "Browse skills available in this conversation",
+        description: "Insert a pinned skill in Work, Plan, Orchestrate, or Orchestrate+",
     },
     Command {
         name: "/mcp",

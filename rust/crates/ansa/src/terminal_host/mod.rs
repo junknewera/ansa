@@ -5,6 +5,7 @@
 pub mod daemon;
 mod evidence;
 pub mod native;
+pub(crate) mod progress;
 pub mod protocol;
 mod shell;
 pub mod tools;

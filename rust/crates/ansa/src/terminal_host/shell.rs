@@ -8,6 +8,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 pub(super) const ARGV: [&str; 5] = ["bash", "--noprofile", "--norc", "--noediting", "-i"];
@@ -46,6 +47,12 @@ struct Run {
     truncated: bool,
     started: bool,
     exit_code: Option<i32>,
+    began: Instant,
+    last_output: Option<Instant>,
+    sample_time: Option<Instant>,
+    previous: Option<ansa_linux::pty::ForegroundUsage>,
+    cpu_delta: Option<u64>,
+    disk_delta: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -58,7 +65,9 @@ pub(super) enum State {
     Busy,
     Ready,
     Starting,
-    Running,
+    Running {
+        observation: super::progress::Observation,
+    },
     Finished {
         exit_code: i32,
         output: String,
@@ -165,6 +174,12 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
             truncated: false,
             started: false,
             exit_code: None,
+            began: Instant::now(),
+            last_output: None,
+            sample_time: None,
+            previous: None,
+            cpu_delta: None,
+            disk_delta: None,
         });
         Ok(())
     }
@@ -205,6 +220,32 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
         self.run.as_ref().is_some_and(|run| run.pipe.is_some())
     }
 
+    pub(super) fn sample(&mut self, pty: &ansa_linux::pty::PtySession) {
+        let now = Instant::now();
+        let Some(run) = self
+            .run
+            .as_mut()
+            .filter(|run| run.started && run.pipe.is_some())
+        else {
+            return;
+        };
+        // Match Carbon's seconds display. Scanning procfs on each 20 ms
+        // receipt poll would add load and distort the measured command.
+        if run
+            .sample_time
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        let current = pty.foreground_usage();
+        (run.cpu_delta, run.disk_delta) = current
+            .as_ref()
+            .zip(run.previous.as_ref())
+            .map_or((None, None), |(new, old)| new.delta(old));
+        run.previous = current;
+        run.sample_time = Some(now);
+    }
+
     pub(super) fn state(&self, operation: Option<&Id>) -> State {
         match (operation, &self.run) {
             (None, _) if self.ready => State::Ready,
@@ -219,7 +260,16 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
                         truncated: run.truncated,
                     }
                 } else if run.started {
-                    State::Running
+                    State::Running {
+                        observation: super::progress::Observation {
+                            operation: run.operation.clone(),
+                            running: true,
+                            elapsed_secs: run.began.elapsed().as_secs(),
+                            last_output_secs_ago: run.last_output.map(|at| at.elapsed().as_secs()),
+                            cpu_ticks_delta: run.cpu_delta,
+                            disk_bytes_delta: run.disk_delta,
+                        },
+                    }
                 } else {
                     State::Starting
                 }
@@ -269,6 +319,7 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
                         break;
                     }
                     Ok(count) => {
+                        run.last_output = Some(Instant::now());
                         display(&bytes[..count]);
                         let keep = count.min(OUTPUT_BYTES - run.output.len());
                         run.output.extend_from_slice(&bytes[..keep]);

@@ -540,7 +540,7 @@ pub(crate) fn local_task_tools_with_git(
     }
     let mut names = vec!["list_directory", "read_file", "search_files"];
     if !scope.writes.is_empty() {
-        names.push("edit_file");
+        names.extend(["edit_file", "edit_file_batch"]);
     }
     if scope.writes.is_empty() && scope.reads.is_empty() && advertised_git {
         names.push("git_snapshot");
@@ -615,6 +615,7 @@ fn register_local_tools(
     ] {
         let first = host.clone();
         let second = host.clone();
+        let legacy_search = host.clone();
         let invoke = Arc::new(move |args: &Json, stop: &Cancel| {
             action(&second, args, stop).unwrap_or_else(error)
         });
@@ -641,6 +642,11 @@ fn register_local_tools(
                 argument_hint: Some(Arc::new(move |args| local_argument_hint(name, args))),
                 read_only: true,
                 invoke: Some(Arc::new(move |invocation, stop| {
+                    if name == "search_files" && invocation.revision != super::search::REVISION {
+                        return legacy_search
+                            .search_version(&invocation.arguments, stop, false)
+                            .unwrap_or_else(error);
+                    }
                     invoke(&invocation.arguments, stop)
                 })),
                 ..Policy::default()
@@ -743,6 +749,9 @@ fn register_local_tools(
     })),recover:Some(Arc::new(move |invocation|recovery.processes.recover_in(invocation, Some(&recovery.settings.directory.join("terminal-workspaces"))))),..Policy::default()})?;
     registry.register_with_policy(Definition {descriptor:Descriptor{name:"get_test_value".into(),description:"Return a fixed test JSON value without side effects".into(),revision:"1".into(),schema:Json::parse(r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#)?},validator:Arc::new(|_|true),executor:Arc::new(|_|Outcome::succeeded(r#"{"ok":true,"value":"OMH_FIXED_VALUE_42"}"#.into()))},Policy {read_only:true,..Policy::default()})?;
     extend(&mut registry)?;
+    // Restoring a full MCP catalogue must keep every pinned tool. The single
+    // edit operation is available when the optional batch would exceed capacity.
+    super::edit::register_batch_if_room(&mut registry, host)?;
     Ok(registry.snapshot())
 }
 

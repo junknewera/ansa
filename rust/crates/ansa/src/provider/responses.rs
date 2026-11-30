@@ -11,8 +11,15 @@ use crate::{
 };
 use std::collections::{BTreeMap, HashSet};
 pub(crate) type TextPreview = Box<dyn FnMut(&str)>;
-type PreviewPart = (String, String, Option<String>, bool);
-type PreviewItem = (Json, Option<Json>, BTreeMap<usize, PreviewPart>);
+type PartKey = (usize, &'static str, usize);
+#[derive(Default)]
+struct ContentParts {
+    added: BTreeMap<PartKey, Json>,
+    done: BTreeMap<PartKey, Json>,
+    delta: BTreeMap<PartKey, String>,
+    text: BTreeMap<PartKey, String>,
+}
+
 struct ValidatedResponse {
     id: String,
     model: String,
@@ -126,6 +133,7 @@ pub(crate) struct Reducer {
     limits: Limits,
     preview: Option<TextPreview>,
     preview_text: String,
+    public_summaries: bool,
     siwc: bool,
     on_unknown_event: Option<fn(&str)>,
 }
@@ -145,6 +153,7 @@ impl Reducer {
             limits,
             preview,
             preview_text: String::new(),
+            public_summaries: false,
             siwc: false,
             on_unknown_event: None,
         }
@@ -169,164 +178,19 @@ impl Reducer {
             // Provisional text still belongs to a validated event prefix.
             // This shares semantic validation with final admission, without
             // constructing an admission receipt before transport EOF.
-            if let Err(error) = self.validate_events(true) {
+            let mut text = String::new();
+            if let Err(error) = self.validate_events(Some(&mut text)) {
                 self.poisoned = true;
                 return Err(error);
             }
-            self.emit_preview();
+            if text.len() > self.preview_text.len() && text.starts_with(&self.preview_text) {
+                self.preview_text = text;
+                if let Some(callback) = &mut self.preview {
+                    callback(&self.preview_text);
+                }
+            }
         }
         Ok(())
-    }
-    fn emit_preview(&mut self) {
-        let mut items: BTreeMap<usize, PreviewItem> = BTreeMap::new();
-        for event in &self.events {
-            let Ok(value) = Json::parse(&event.data) else {
-                continue;
-            };
-            let Ok(ty) = value.text_field("type") else {
-                continue;
-            };
-            match ty {
-                "response.output_item.added" => {
-                    if let (Ok(i), Ok(item)) =
-                        (value.usize_field("output_index"), value.field("item"))
-                    {
-                        items.insert(i, (item.clone(), None, BTreeMap::new()));
-                    }
-                }
-                "response.output_item.done" => {
-                    if let (Ok(i), Ok(item)) =
-                        (value.usize_field("output_index"), value.field("item"))
-                        && let Some(state) = items.get_mut(&i)
-                    {
-                        state.1 = Some(item.clone())
-                    }
-                }
-                "response.content_part.added" | "response.reasoning_summary_part.added" => {
-                    let summary = ty.starts_with("response.reasoning_summary_");
-                    if let (Ok(i), Ok(j), Ok(part)) = (
-                        value.usize_field("output_index"),
-                        value.usize_field(if summary {
-                            "summary_index"
-                        } else {
-                            "content_index"
-                        }),
-                        value.field("part"),
-                    ) && let (Ok(kind), Ok(text)) = (
-                        part.text_field("type"),
-                        part.text_field(if part.text_field("type") == Ok("refusal") {
-                            "refusal"
-                        } else {
-                            "text"
-                        }),
-                    ) && let Some(state) = items.get_mut(&i)
-                    {
-                        state.2.insert(
-                            j,
-                            (kind.to_owned(), String::new(), Some(text.to_owned()), false),
-                        );
-                    }
-                }
-                "response.output_text.delta"
-                | "response.refusal.delta"
-                | "response.reasoning_summary_text.delta" => {
-                    let summary = ty.starts_with("response.reasoning_summary_");
-                    if let (Ok(i), Ok(j), Ok(delta)) = (
-                        value.usize_field("output_index"),
-                        value.usize_field(if summary {
-                            "summary_index"
-                        } else {
-                            "content_index"
-                        }),
-                        value.text_field("delta"),
-                    ) && let Some(part) = items.get_mut(&i).and_then(|s| s.2.get_mut(&j))
-                    {
-                        part.1.push_str(delta);
-                        part.2 = None;
-                    }
-                }
-                "response.output_text.done"
-                | "response.refusal.done"
-                | "response.reasoning_summary_text.done" => {
-                    let summary = ty.starts_with("response.reasoning_summary_");
-                    let field = if ty.starts_with("response.refusal.") {
-                        "refusal"
-                    } else {
-                        "text"
-                    };
-                    if let (Ok(i), Ok(j), Ok(text)) = (
-                        value.usize_field("output_index"),
-                        value.usize_field(if summary {
-                            "summary_index"
-                        } else {
-                            "content_index"
-                        }),
-                        value.text_field(field),
-                    ) && let Some(part) = items.get_mut(&i).and_then(|s| s.2.get_mut(&j))
-                    {
-                        part.2 = Some(text.to_owned());
-                    }
-                }
-                "response.content_part.done" | "response.reasoning_summary_part.done" => {
-                    let summary = ty.starts_with("response.reasoning_summary_");
-                    if let (Ok(i), Ok(j)) = (
-                        value.usize_field("output_index"),
-                        value.usize_field(if summary {
-                            "summary_index"
-                        } else {
-                            "content_index"
-                        }),
-                    ) && let Some(part) = items.get_mut(&i).and_then(|s| s.2.get_mut(&j))
-                    {
-                        part.3 = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut text = String::new();
-        for (_index, (added, done, parts)) in items {
-            if let Some(item) = done {
-                if item.text_field("type").ok() == Some("message")
-                    && let Ok(content) = item.field("content").and_then(Json::elements)
-                {
-                    for part in content {
-                        let value = part
-                            .text_field(if part.text_field("type") == Ok("refusal") {
-                                "refusal"
-                            } else {
-                                "text"
-                            })
-                            .unwrap_or("");
-                        if text.len() + value.len() > 64 * 1024 {
-                            return;
-                        };
-                        text.push_str(value)
-                    }
-                };
-                continue;
-            };
-            if added.text_field("type").ok() == Some("message") {
-                for (_, (kind, delta, final_text, closed)) in parts {
-                    let _ = kind;
-                    let value = final_text.unwrap_or(delta);
-                    if text.len() + value.len() > 64 * 1024 {
-                        return;
-                    };
-                    text.push_str(&value);
-                    if !closed {
-                        break;
-                    }
-                }
-            };
-            break;
-        }
-        if text.len() > self.preview_text.len() && text.starts_with(&self.preview_text) {
-            self.preview_text = text.clone();
-            if let Some(callback) = &mut self.preview {
-                callback(&self.preview_text)
-            }
-        }
     }
     pub(crate) fn finish(&mut self) -> Result<AdmittedResponse, &'static str> {
         if self.poisoned {
@@ -340,7 +204,7 @@ impl Reducer {
     }
     fn finish_inner(&self) -> Result<AdmittedResponse, &'static str> {
         let value = self
-            .validate_events(false)?
+            .validate_events(None)?
             .ok_or("response_premature_eof")?;
         if let Some(format) = self.request.final_format() {
             if value.calls.is_empty() {
@@ -363,7 +227,7 @@ impl Reducer {
     }
     fn validate_events(
         &self,
-        allow_prefix: bool,
+        preview: Option<&mut String>,
     ) -> Result<Option<ValidatedResponse>, &'static str> {
         if self.events.is_empty() {
             return Err("response_empty");
@@ -379,10 +243,7 @@ impl Reducer {
         let mut ids = HashSet::new();
         let mut calls = Vec::new();
         let mut progress = false;
-        let mut parts: BTreeMap<(usize, &'static str, usize), Json> = BTreeMap::new();
-        let mut part_done: BTreeMap<(usize, &'static str, usize), Json> = BTreeMap::new();
-        let mut text_delta: BTreeMap<(usize, &'static str, usize), String> = BTreeMap::new();
-        let mut text_final: BTreeMap<(usize, &'static str, usize), String> = BTreeMap::new();
+        let mut parts = ContentParts::default();
         for event in &self.events {
             let value = Json::parse_with_limits(
                 &event.data,
@@ -566,27 +427,28 @@ impl Reducer {
                                 return Err("added_content_conflict");
                             }
                             let range = (i, field, 0)..=(i, field, usize::MAX);
-                            let observed = parts.range(range.clone());
+                            let observed = parts.added.range(range.clone());
                             let count = observed.clone().count();
                             if count != 0 && finals.is_some_and(|p| p.len() != count) {
                                 return Err("content_part_count");
                             }
                             for (key, _) in observed {
                                 let closed =
-                                    part_done.get(key).ok_or("content_part_final_conflict")?;
+                                    parts.done.get(key).ok_or("content_part_final_conflict")?;
                                 if finals.is_some_and(|p| p.get(key.2) != Some(closed)) {
                                     return Err("content_part_final_conflict");
                                 }
                             }
                             if optional {
-                                if text_delta
+                                if parts
+                                    .delta
                                     .range(range.clone())
-                                    .any(|(key, _)| !text_final.contains_key(key))
+                                    .any(|(key, _)| !parts.text.contains_key(key))
                                 {
                                     return Err("reasoning_text_incomplete");
                                 }
                                 if let Some(finals) = finals {
-                                    for (&(_, _, j), text) in text_final.range(range) {
+                                    for (&(_, _, j), text) in parts.text.range(range) {
                                         if finals
                                             .get(j)
                                             .and_then(|part| part.text_field("text").ok())
@@ -649,9 +511,12 @@ impl Reducer {
                     let key = (i, group, j);
                     let is_part = ty.contains("part.");
                     if is_part && ty.ends_with(".added") {
-                        if j != parts.range((i, group, 0)..=(i, group, usize::MAX)).count()
-                            || text_delta.contains_key(&key)
-                            || text_final.contains_key(&key)
+                        if j != parts
+                            .added
+                            .range((i, group, 0)..=(i, group, usize::MAX))
+                            .count()
+                            || parts.delta.contains_key(&key)
+                            || parts.text.contains_key(&key)
                         {
                             return Err("content_part_order");
                         }
@@ -663,12 +528,12 @@ impl Reducer {
                             || !p
                                 .text_field(if kind == "refusal" { "refusal" } else { "text" })?
                                 .is_empty()
-                            || parts.insert(key, p).is_some()
+                            || parts.added.insert(key, p).is_some()
                         {
                             return Err("content_part_added");
                         }
                     } else {
-                        let kind = match parts.get(&key) {
+                        let kind = match parts.added.get(&key) {
                             Some(part) => part.text_field("type")?,
                             // Reasoning text can stream without optional content-part envelopes.
                             None if raw_text && !is_part => "reasoning_text",
@@ -678,15 +543,16 @@ impl Reducer {
                         if is_part {
                             let p = value.field("part")?.clone();
                             if p.text_field("type")? != kind
-                                || text_final
+                                || parts
+                                    .text
                                     .get(&key)
                                     .is_none_or(|t| p.text_field(field).ok() != Some(t.as_str()))
-                                || part_done.insert(key, p).is_some()
+                                || parts.done.insert(key, p).is_some()
                             {
                                 return Err("content_part_final");
                             }
                         } else {
-                            if text_final.contains_key(&key) {
+                            if parts.text.contains_key(&key) {
                                 return Err("text_after_done");
                             };
                             let wanted = if ty.starts_with("response.refusal.") {
@@ -703,17 +569,17 @@ impl Reducer {
                             };
                             if ty.ends_with(".delta") {
                                 let text = value.text_field("delta")?;
-                                let slot = text_delta.entry(key).or_default();
+                                let slot = parts.delta.entry(key).or_default();
                                 if slot.len().saturating_add(text.len()) > self.limits.body {
                                     return Err("text_limit");
                                 };
                                 slot.push_str(text)
                             } else {
                                 let text = value.text_field(field)?.to_owned();
-                                if text_delta.get(&key).is_some_and(|d| d != &text) {
+                                if parts.delta.get(&key).is_some_and(|d| d != &text) {
                                     return Err("text_delta_conflict");
                                 };
-                                text_final.insert(key, text);
+                                parts.text.insert(key, text);
                             }
                         }
                     }
@@ -747,7 +613,10 @@ impl Reducer {
                 return Err("duplicate_call_id");
             }
         }
-        if allow_prefix && terminal.is_none() {
+        if terminal.is_none()
+            && let Some(text) = preview
+        {
+            parts.public_prefix(&added, &done, self.public_summaries, text)?;
             return Ok(None);
         }
         let terminal = terminal.ok_or("response_premature_eof")?;
@@ -835,6 +704,104 @@ impl Reducer {
             calls,
             usage,
         }))
+    }
+}
+
+impl ContentParts {
+    /// Project only public fields from the validated prefix. A reasoning item's
+    /// content[0] and summary[0] have separate lifecycles and visibility.
+    fn public_prefix(
+        &self,
+        added: &BTreeMap<usize, Json>,
+        done: &BTreeMap<usize, Json>,
+        summaries: bool,
+        text: &mut String,
+    ) -> Result<(), &'static str> {
+        let mut previous_summary = false;
+        for (&index, item) in added {
+            let complete = done.get(&index);
+            let field = match item.text_field("type")? {
+                "message" => Some("content"),
+                "reasoning" if summaries => Some("summary"),
+                _ => None,
+            };
+            if let Some(field) = field {
+                let is_summary = field == "summary";
+                let mut first = true;
+                let mut append = |value: &str| {
+                    if value.is_empty() {
+                        return true;
+                    }
+                    let separator = if first && !text.is_empty() && (previous_summary || is_summary)
+                    {
+                        "\n\n"
+                    } else if is_summary && !first {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    let label = if first && is_summary {
+                        "Reasoning summary · "
+                    } else {
+                        ""
+                    };
+                    if text.len() + separator.len() + label.len() + value.len() > 64 * 1024 {
+                        return false;
+                    }
+                    text.push_str(separator);
+                    text.push_str(label);
+                    text.push_str(value);
+                    first = false;
+                    true
+                };
+                // Some providers supply an already populated public item on
+                // output_item.added instead of streaming its individual parts.
+                let filled = if let Some(item) = complete {
+                    Some(item)
+                } else if summaries && !item.field(field)?.elements()?.is_empty() {
+                    Some(item)
+                } else {
+                    None
+                };
+                if let Some(item) = filled {
+                    for part in item.field(field)?.elements()? {
+                        let key = match (field, part.text_field("type")?) {
+                            ("summary", "summary_text") | ("content", "output_text") => "text",
+                            ("content", "refusal") => "refusal",
+                            _ => continue,
+                        };
+                        if !append(part.text_field(key)?) {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    for (key, part) in self
+                        .added
+                        .range((index, field, 0)..=(index, field, usize::MAX))
+                    {
+                        if matches!(
+                            (field, part.text_field("type")?),
+                            ("summary", "summary_text") | ("content", "output_text" | "refusal")
+                        ) && let Some(value) = self.text.get(key).or_else(|| self.delta.get(key))
+                            && !append(value)
+                        {
+                            return Ok(());
+                        }
+                        if !self.done.contains_key(key) {
+                            break;
+                        }
+                    }
+                }
+                if !first {
+                    previous_summary = is_summary;
+                }
+            }
+            // A later item must not displace text from an unfinished one.
+            if complete.is_none() {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1034,6 +1001,10 @@ impl ResponseStream {
         stream.reducer.siwc = true;
         stream.reducer.on_unknown_event = Some(on_unknown_event);
         stream
+    }
+    pub(crate) fn with_public_summaries(mut self, enabled: bool) -> Self {
+        self.reducer.public_summaries = enabled;
+        self
     }
     #[cfg(feature = "protocol-test-adapter")]
     #[allow(dead_code)]

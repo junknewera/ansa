@@ -1282,7 +1282,6 @@ mod tests {
             json!([{"type":"refusal","refusal":"refused"}]),
             json!(42),
             json!({"type":"output_text","text":"text"}),
-            json!("also returned text"),
         ] {
             response["choices"][0]["message"]["content"] = content;
             assert!(matches!(
@@ -1290,6 +1289,11 @@ mod tests {
                 Err("openrouter_mixed_output")
             ));
         }
+        response["choices"][0]["message"]["content"] = json!("Checking the file.");
+        assert!(matches!(
+            decode(&config, &response),
+            Err("unadvertised_function")
+        ));
         response["choices"][0]["message"]["refusal"] = json!("refused");
         assert!(matches!(
             decode(&config, &response),

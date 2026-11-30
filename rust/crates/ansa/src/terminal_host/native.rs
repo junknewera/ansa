@@ -34,6 +34,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod shell_view;
+pub(crate) use shell_view::{Anchor, CommandToken, ViewQuery, Viewport};
+
 const ARGUMENT: &str = "--internal-terminal-worker-v1";
 const TICK: Duration = Duration::from_millis(4);
 const WRITE_BUDGET: Duration = Duration::from_millis(200);
@@ -74,8 +77,7 @@ enum Request {
     Close,
     Capture,
     Viewport {
-        top: Option<usize>,
-        height: usize,
+        query: ViewQuery,
     },
     Status,
     Read {
@@ -96,16 +98,6 @@ enum Response {
     Status { exit: Option<Exit> },
     Read { output: Output },
     ShellStatus { state: shell::State },
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Viewport {
-    pub scroll: usize,
-    pub history: usize,
-    pub live_top: usize,
-    pub height: usize,
-    pub text: String,
-    pub exit: Option<Exit>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -297,6 +289,7 @@ impl Drop for Worker {
 /// Backend intended for a single serialized coordinator. Client loss closes
 /// this attached slice. Detached ownership requires a separate live host.
 pub struct NativeBackend {
+    pub(super) monitor: super::progress::Monitor,
     executable: PathBuf,
     workers: BTreeMap<Id, Worker>,
     stop: Arc<Stop>,
@@ -356,6 +349,7 @@ impl NativeBackend {
         Self {
             executable,
             workers: BTreeMap::new(),
+            monitor: Default::default(),
             stop: Arc::new(Stop::default()),
             workspace_registry,
             evidence: None,
@@ -520,6 +514,9 @@ impl<J: Journal> Host<J, NativeBackend> {
             .and_then(|worker| worker.call(Request::ShellStatus { operation }));
         match response {
             Some(Response::ShellStatus { state }) => {
+                if let shell::State::Running { observation } = &state {
+                    self.backend.monitor.publish(observation.clone());
+                }
                 if matches!(
                     state,
                     shell::State::Exited {
@@ -578,8 +575,7 @@ impl<J: Journal> Host<J, NativeBackend> {
         &mut self,
         terminal: &Id,
         epoch: u64,
-        top: Option<usize>,
-        height: usize,
+        query: ViewQuery,
     ) -> Result<Viewport, &'static str> {
         let permit = self.read_permit(Writer::Human, terminal, epoch, 0)?;
         let worker = self
@@ -587,8 +583,7 @@ impl<J: Journal> Host<J, NativeBackend> {
             .workers
             .get_mut(terminal)
             .ok_or("terminal_worker_lost")?;
-        let Some(Response::Viewport { page }) = worker.call(Request::Viewport { top, height })
-        else {
+        let Some(Response::Viewport { page }) = worker.call(Request::Viewport { query }) else {
             return Err("terminal_worker_lost");
         };
         if !self.recheck_read(&permit) {
@@ -901,7 +896,7 @@ impl WorkerTerminal {
                 if continuous { SHELL_HISTORY_ROWS } else { 0 },
                 History::default(),
             ),
-            filter: EscapeFilter::new(vec![]),
+            filter: EscapeFilter::plain_output(),
             output: Retained::default(),
             sequence: 1,
             exit: None,
@@ -962,52 +957,11 @@ impl WorkerTerminal {
         screen
     }
 
-    fn viewport(&mut self, top: Option<usize>, height: usize) -> Viewport {
+    fn viewport(&mut self, query: ViewQuery) -> Viewport {
         let (screen, counters) = self.parser.screen_and_callbacks_mut();
-        let (rows, columns) = screen.size();
-        let rows = usize::from(rows.get());
-        let height = height.clamp(1, usize::from(MAX_ROWS));
-        let columns = columns.get();
-        let retained = screen.scrollback_len();
-        let history = if screen.alternate_screen() {
-            0
-        } else {
-            let live_rows = screen
-                .rows(0, columns)
-                .enumerate()
-                .filter(|(_, line)| !line.is_empty())
-                .last()
-                .map_or(0, |(row, _)| row + 1);
-            (retained + live_rows).saturating_sub(height)
-        };
-        let live_top = counters.discarded.saturating_add(history);
-        let scroll = top.map_or(0, |top| live_top.saturating_sub(top).min(history));
-        let mut row = history - scroll;
-        let end = (row + height).min(retained + rows);
-        let mut page = Vec::with_capacity(end - row);
-        // vt100 exposes at most one PTY-sized slice even when the inspector is taller.
-        while row < end {
-            screen.set_scrollback(retained.saturating_sub(row));
-            let skip = row.saturating_sub(retained);
-            let count = (end - row).min(rows - skip);
-            page.extend(
-                screen
-                    .rows(0, columns)
-                    .skip(skip)
-                    .take(count)
-                    .map(|line| line.replace(char::is_control, "\u{fffd}")),
-            );
-            row += count;
-        }
-        screen.set_scrollback(0);
-        Viewport {
-            scroll,
-            history,
-            live_top,
-            height: page.len(),
-            text: page.join("\n"),
-            exit: self.exit.clone(),
-        }
+        let mut page = shell_view::viewport(screen, counters.discarded, query);
+        page.exit = self.exit.clone();
+        page
     }
 
     fn observe(&mut self, request: Request) -> Response {
@@ -1015,8 +969,8 @@ impl WorkerTerminal {
             Request::Capture => Response::Capture {
                 screen: self.capture(),
             },
-            Request::Viewport { top, height } => Response::Viewport {
-                page: self.viewport(top, height),
+            Request::Viewport { query } => Response::Viewport {
+                page: self.viewport(query),
             },
             Request::Status => Response::Status {
                 exit: self.exit.clone(),
@@ -1080,6 +1034,9 @@ fn worker_loop(
     let mut last_input = started;
     loop {
         terminal.poll_shell()?;
+        if let Some(shell) = &mut terminal.shell {
+            shell.sample(pty);
+        }
         let drain = terminal.drain(pty)?;
         if matches!(drain, Drain::Limit) {
             return Ok(End::Automatic(EndReason::OutputLimit));
@@ -1148,9 +1105,7 @@ fn worker_loop(
                 {
                     if pty.notify_foreground_shell().is_ok() {
                         let line = format!("$ {}\r\n", command.replace('\n', "\r\n"));
-                        terminal
-                            .filter
-                            .process(line.as_bytes(), &mut terminal.parser);
+                        shell_view::echo(&mut terminal.parser, &command);
                         terminal.output.push(line.as_bytes());
                         Effect::Delivered {
                             count: command.len(),
@@ -1298,20 +1253,35 @@ mod tests {
         for line in 0..SHELL_HISTORY_ROWS {
             terminal.parser.process(format!("{line:04}\r\n").as_bytes());
         }
-        let live = terminal.viewport(None, 10);
-        let top = live.live_top - 10;
-        let before = terminal.viewport(Some(top), 10);
+        let query = ViewQuery {
+            width: 80,
+            height: 10,
+            top: None,
+        };
+        let live = terminal.viewport(query);
+        let before = terminal.viewport(ViewQuery {
+            top: Some((live.anchor, -10)),
+            ..query
+        });
+        let top = before.anchor;
         for line in SHELL_HISTORY_ROWS..SHELL_HISTORY_ROWS + 90 {
             terminal.parser.process(format!("{line:04}\r\n").as_bytes());
         }
-        let after = terminal.viewport(Some(top), 80);
+        let after = terminal.viewport(ViewQuery {
+            top: Some((top, 0)),
+            height: 80,
+            ..query
+        });
         assert_eq!(after.height, 80);
-        assert_eq!(after.live_top - after.scroll, top);
+        assert_eq!(after.anchor, top);
         assert_eq!(after.text.lines().next(), before.text.lines().next());
         assert_eq!(after.text.lines().last(), Some("1083"));
         assert_eq!(terminal.capture().text.lines().last(), Some("1113"));
-        let oldest = terminal.viewport(Some(0), 10);
-        assert!(oldest.live_top > oldest.history);
+        let oldest = terminal.viewport(ViewQuery {
+            top: Some((Anchor::default(), 0)),
+            ..query
+        });
+        assert!(oldest.anchor > Anchor::default());
         assert!(oldest.text.starts_with("0067\n"));
     }
 
@@ -1331,7 +1301,11 @@ mod tests {
                 .parser
                 .process(format!("{line:03} {fill}\r\n").as_bytes());
         }
-        let page = terminal.viewport(None, 128);
+        let page = terminal.viewport(ViewQuery {
+            top: None,
+            width: 256,
+            height: 128,
+        });
         assert!(page.text.len() > 64 * 1024);
         assert!(
             page.text

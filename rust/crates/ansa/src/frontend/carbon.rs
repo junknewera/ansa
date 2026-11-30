@@ -1328,6 +1328,36 @@ fn clipped(text: &str, columns: usize) -> String {
 fn padded(text: &str, columns: usize) -> String {
     format!("{text}{}", " ".repeat(columns.saturating_sub(cells(text))))
 }
+pub(super) fn shell_text(
+    text: &str,
+    styles: &[(usize, usize, crate::terminal_host::native::CommandToken)],
+) -> String {
+    use crate::terminal_host::native::CommandToken::*;
+    let mut at = 0;
+    let mut painted = String::new();
+    for &(start, end, token) in styles {
+        let (Some(plain), Some(word)) = (text.get(at..start), text.get(start..end)) else {
+            continue;
+        };
+        painted.push_str(plain);
+        let ink = match token {
+            Program => MINT,
+            Flag => SKY,
+            Argument => MUTED,
+            Operator => AMBER,
+        };
+        if token == Program {
+            painted.push_str("\x1b[1m");
+        }
+        painted.push_str(ink);
+        painted.push_str(word);
+        painted.push_str(RESET);
+        at = end;
+    }
+    painted.push_str(&text[at..]);
+    painted
+}
+
 fn safe_grid_line(text: &str, width: usize, color: bool) -> String {
     let mut safe = String::new();
     let mut at = 0;
@@ -1706,6 +1736,10 @@ fn inspector_rows(
             &panel.lines
         };
         for (index, text) in lines.iter().enumerate().skip(panel.offset).take(available) {
+            if panel.kind == InspectorKind::Shell {
+                rows.push(safe_grid_line(text, width, color));
+                continue;
+            }
             let safe = clipped(text, width);
             let selected = panel.selected == Some(index);
             let style = if selected {

@@ -274,6 +274,8 @@ pub struct SavedTurn {
     pub results: Vec<SavedResult>,
     pub previous_results: Vec<SavedResult>,
     pub intent: Option<Invocation>,
+    final_agent_write: Option<Json>,
+    withheld_operations: BTreeSet<String>,
     side_replies: BTreeMap<String, Arc<Vec<Json>>>,
     pub stage: String,
     pub diagnostic: String,
@@ -289,6 +291,9 @@ pub struct SavedTurn {
 }
 impl SavedTurn {
     pub(crate) fn recoverable_unknown(&self) -> Option<&str> {
+        if let Some(value) = &self.final_agent_write {
+            return value.text_field("origin_operation").ok();
+        }
         if !matches!(self.stage.as_str(), "tools" | "cancelled") || self.tools_response.is_none() {
             return None;
         }
@@ -308,8 +313,37 @@ impl SavedTurn {
         .then(|| last.result.operation_id())
     }
 
+    /// A queued message cannot acknowledge an uncertain write on another session's behalf.
+    pub(crate) fn needs_delegate_recovery(&self) -> bool {
+        if self.final_agent_write.is_some() {
+            return true;
+        }
+        if let Some(intent) = &self.intent {
+            return super::agent_writes::writable_start(intent);
+        }
+        let Some((result, prefix)) = self.results.split_last() else {
+            return false;
+        };
+        result.result.effects() == Effects::Unknown
+            && (super::agent_writes::unknown_writer(result).is_some()
+                || self
+                    .tools_response
+                    .as_ref()
+                    .and_then(|r| r.calls().get(prefix.len()))
+                    .is_some_and(|call| {
+                        call.name == delegation::START
+                            && Json::parse(&call.arguments)
+                                .and_then(|a| Ok(!a.field("paths")?.elements()?.is_empty()))
+                                .unwrap_or(false)
+                    }))
+    }
+
     pub(crate) fn automatic_terminal_recovery(&self) -> Option<&str> {
-        if self.stage != "tools" || self.paused || self.intent.is_some() {
+        if self.stage != "tools"
+            || self.paused
+            || self.intent.is_some()
+            || self.needs_delegate_recovery()
+        {
             return None;
         }
         let (result, prefix) = self.results.split_last()?;
@@ -338,6 +372,16 @@ impl SavedTurn {
             self.recoverable_unknown() == Some(operation),
             "session_recovery_operation",
         )?;
+        if let Some(value) = &self.final_agent_write {
+            // Discard the unconfirmed final answer. The next model call sees the
+            // actual launch receipt plus the uncertainty that the human acknowledged.
+            let mut request = self.next.clone();
+            request.input.push(Json::object(vec![
+                ("role", Json::string("user")?),
+                ("content", Json::string(&format!("The writable helper {} has an unknown result for operation {}. Inspect the workspace before continuing. Do not repeat the helper's edit.", value.text_field("agent_id")?, value.text_field("unknown_operation")?))?)
+            ])?);
+            return request.with_input_bounds();
+        }
         let response = self
             .tools_response
             .as_ref()
@@ -367,7 +411,12 @@ impl SavedTurn {
     pub(crate) fn repeats_unknown_call(&self, name: &str, arguments: &Json) -> bool {
         self.previous_results
             .iter()
-            .filter(|result| result.result.effects() == Effects::Unknown)
+            .filter(|result| {
+                result.result.effects() == Effects::Unknown
+                    && !self
+                        .withheld_operations
+                        .contains(result.result.operation_id())
+            })
             .any(|result| {
                 self.next.input.iter().any(|item| {
                     item.text_field("type") == Ok("function_call")
@@ -608,6 +657,7 @@ pub struct State {
     pub history_bytes: usize,
     completed_starts: Arc<Vec<usize>>,
     context_usage: Option<ContextUsage>,
+    pub(crate) agent_writes: super::agent_writes::AgentWrites,
     pub submits: BTreeMap<String, Receipt>,
     pub turn: Option<SavedTurn>,
     pub(crate) user_mode: AgentMode,
@@ -638,6 +688,7 @@ impl State {
             history_bytes: 2,
             completed_starts: Arc::default(),
             context_usage: None,
+            agent_writes: Default::default(),
             submits: BTreeMap::new(),
             turn: None,
             user_mode: AgentMode::Basic,
@@ -1027,8 +1078,13 @@ impl State {
                 Epoch {
                     id: sha256(provenance.dump().as_bytes()),
                     instructions: format!(
-                        "{}\nYou lead this task. Answer questions directly. If the user only asks for a plan, give the plan in chat. For implementation requests, explain your plan briefly when useful, then edit and test in this turn. Ask the user when a material choice is unresolved. Use delegate_task for independent work when useful. Its report is evidence for your next decision. Report blockers promptly.",
-                        self.epoch.instructions
+                        "{}\nYou lead this task. Answer questions directly. If the user only asks for a plan, give the plan in chat. For implementation requests, explain your plan briefly when useful, then edit and test in this turn. Ask the user when a material choice is unresolved. Use delegate_task for independent work when useful. Its report is evidence for your next decision. Report blockers promptly.{}",
+                        self.epoch.instructions,
+                        if matches!(delegate_revision, DelegationRevision::V3) {
+                            " Use start_agent for work that can run alongside your own. Read its updates with agent_status and use steer_agent for in-scope clarifications. Collect the final report before concluding; ending the turn stops unfinished helpers."
+                        } else {
+                            ""
+                        }
                     ),
                     exact_state: provenance,
                 },
@@ -1101,6 +1157,9 @@ impl State {
     }
     pub fn unknown_operation(&self) -> Option<&str> {
         let turn = self.turn.as_ref()?;
+        if let Some(value) = &turn.final_agent_write {
+            return value.text_field("origin_operation").ok();
+        }
         turn.intent
             .as_ref()
             .map(|i| i.operation.as_str())
@@ -1122,6 +1181,7 @@ impl State {
             history_bytes: self.history_bytes,
             completed_starts: self.completed_starts.clone(),
             context_usage: self.context_usage.clone(),
+            agent_writes: self.agent_writes.clone(),
             submits: BTreeMap::new(),
             turn: self.turn.clone(),
             user_mode: self.user_mode,
@@ -1376,6 +1436,65 @@ impl State {
             }));
             return Ok(None);
         }
+        if kind == "terminal_status" {
+            let turn = self.turn.as_ref().ok_or("session_turn_identity")?;
+            let sample: crate::terminal_host::progress::Observation =
+                serde_json::from_str(&event.field("observation")?.dump())
+                    .map_err(|_| "session_terminal_status")?;
+            let intent = turn.intent.as_ref().ok_or("session_terminal_status")?;
+            let command = event.text_field("command")?;
+            let message = self
+                .followups
+                .iter_mut()
+                .find(|m| m.command.0 == command)
+                .ok_or("session_terminal_status")?;
+            let text = event.text_field("text")?;
+            need(
+                turn.receipt.turn.0 == event.text_field("turn")?
+                    && turn.stage == "tools"
+                    && !turn.paused
+                    && intent.name == crate::terminal_host::tools::EXEC
+                    && intent.operation == sample.operation.as_str()
+                    && message.target == turn.receipt.request
+                    && message.state == "queued"
+                    && text
+                        == sample.answer(&message.text, intent.arguments.text_field("command")?),
+                "session_terminal_status",
+            )?;
+            // This question is already answered. Keep dispatching the original
+            // admitted batch; a real steering instruction still uses its queue.
+            let status_only = event.field("status_only")?.boolean()?;
+            need(
+                Some(status_only) == crate::terminal_host::progress::status_intent(&message.text),
+                "session_terminal_status",
+            )?;
+            if status_only {
+                Arc::make_mut(message).state = "status_answered".into();
+            } else {
+                Arc::make_mut(message).state = "answered".into();
+                let turn = self.turn.as_mut().ok_or("session_turn_identity")?;
+                turn.side_replies.insert(
+                    command.into(),
+                    Arc::new(vec![Json::object(vec![
+                        ("role", Json::string("assistant")?),
+                        ("content", Json::string(text)?),
+                    ])?]),
+                );
+            }
+            let turn = self.turn.as_ref().ok_or("session_turn_identity")?;
+            for (role, text) in [("user", message.text.as_str()), ("assistant", text)] {
+                Arc::make_mut(&mut self.transcript).append(Entry {
+                    tool: None,
+                    turn: turn.receipt.turn.clone(),
+                    request: turn.receipt.request.clone(),
+                    role: role.into(),
+                    text: text.into(),
+                    state: "delivered".into(),
+                    mode: turn.receipt.mode,
+                });
+            }
+            return Ok(None);
+        }
         if kind == "side_reply" {
             let command = CommandId(event.text_field("command")?.to_owned());
             let response = load_response(event.field("response")?)?;
@@ -1512,9 +1631,9 @@ impl State {
         }
         if kind == "accepted" {
             need(
-                self.turn
-                    .as_ref()
-                    .is_none_or(|t| t.stage == "completed" || t.stage == "cancelled"),
+                self.turn.as_ref().is_none_or(|t| {
+                    t.stage == "completed" || t.stage == "cancelled" && !t.needs_delegate_recovery()
+                }),
                 "session_active_turn",
             )?;
             let id = event.text_field("command")?;
@@ -1705,6 +1824,8 @@ impl State {
                 results: vec![],
                 previous_results: vec![],
                 intent: None,
+                final_agent_write: None,
+                withheld_operations: BTreeSet::new(),
                 side_replies: BTreeMap::new(),
                 stage: stage.into(),
                 diagnostic: String::new(),
@@ -1930,6 +2051,7 @@ impl State {
                                 || result.result.effects() == Effects::KnownResult),
                         "session_outcome_identity",
                     )?;
+                    self.agent_writes.record(intent, &result)?;
                     current.results.push(result);
                     current.intent = None;
                 }
@@ -2048,6 +2170,17 @@ impl State {
                     )?;
                     let code = event.text_field("diagnostic")?;
                     need(valid_id(code), "session_diagnostic")?;
+                    if event.has("agent_write") {
+                        let value = event.field("agent_write")?;
+                        need(
+                            code == "delegate_effect_unknown"
+                                && current.stage == "final"
+                                && current.final_agent_write.is_none()
+                                && self.agent_writes.unresolved(value),
+                            "session_delegate_outcome",
+                        )?;
+                        current.final_agent_write = Some(value.clone());
+                    }
                     current.diagnostic = code.into();
                     current.paused = true;
                 }
@@ -2077,6 +2210,7 @@ impl State {
                     if automatic {
                         need(
                             event.field("automatic")?.boolean()?
+                                && !current.needs_delegate_recovery()
                                 && recovery.is_some()
                                 && (recovery == current.automatic_terminal_recovery()
                                     || pending_followup
@@ -2094,7 +2228,35 @@ impl State {
                         current.legacy_tool_limits = false;
                     }
                     let next = if let Some(operation) = recovery {
-                        let next = current.recovery_request(operation)?;
+                        let mut next = current.recovery_request(operation)?;
+                        if !automatic
+                            && let Some(value) = current
+                                .results
+                                .last()
+                                .and_then(super::agent_writes::unknown_writer)
+                        {
+                            if self.agent_writes.unresolved(&value)
+                                && value.field("parent_tool_started").and_then(Json::boolean)
+                                    == Ok(false)
+                            {
+                                current.withheld_operations.insert(operation.into());
+                                let notice =
+                                    next.input.last_mut().ok_or("session_recovery_operation")?;
+                                *notice = Json::object(vec![
+                                    ("role", Json::string("user")?),
+                                    (
+                                        "content",
+                                        Json::string(&format!(
+                                            "The parent tool did not run. The writable helper {} has an unknown effect for {}. Inspect the workspace before continuing and do not repeat the helper's edit.",
+                                            value.text_field("agent_id")?,
+                                            value.text_field("unknown_operation")?
+                                        ))?,
+                                    ),
+                                ])?;
+                                next = next.with_input_bounds()?;
+                            }
+                            self.agent_writes.acknowledge(&value);
+                        }
                         if let Some(result) = current.unresolved_result() {
                             current.results.push(result);
                         }
@@ -2107,11 +2269,15 @@ impl State {
                     };
                     if let Some(next) = next {
                         current.next = next;
-                        let response = current
-                            .tools_response
-                            .take()
-                            .ok_or("session_recovery_operation")?;
-                        current.operation_offset += response.calls().len();
+                        if let Some(value) = current.final_agent_write.take() {
+                            self.agent_writes.acknowledge(&value);
+                        } else {
+                            let response = current
+                                .tools_response
+                                .take()
+                                .ok_or("session_recovery_operation")?;
+                            current.operation_offset += response.calls().len();
+                        }
                         current.previous_results.append(&mut current.results);
                         current.response = None;
                         current.rejected_response = None;

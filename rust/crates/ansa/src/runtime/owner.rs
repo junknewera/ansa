@@ -2,7 +2,7 @@
 use super::{
     dispatch::Gate,
     outbox::Outbox,
-    shutdown::{ChildLookup, Closing, Envelope, Mailboxes},
+    shutdown::{ChildLookup, ChildQuery, Closing, Envelope, Mailboxes},
     work::*,
     *,
 };
@@ -37,7 +37,12 @@ fn child_tool_receipt(saved: &SavedResult, detail: Option<&ToolDetail>) -> Child
     let tool = detail.map_or("unknown", |detail| detail.name.as_str());
     let local_evidence = matches!(
         tool,
-        "read_file" | "list_directory" | "search_files" | "edit_file" | "git_snapshot"
+        "read_file"
+            | "list_directory"
+            | "search_files"
+            | "edit_file"
+            | "edit_file_batch"
+            | "git_snapshot"
     );
     let output_excerpt = if local_evidence {
         result.output().chars().take(200).collect()
@@ -62,6 +67,7 @@ fn child_tool_receipt(saved: &SavedResult, detail: Option<&ToolDetail>) -> Child
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolTask {
+    CheckFinal,
     Prepare,
     Execute,
     Recover,
@@ -314,11 +320,9 @@ impl Owner {
         !self.busy()
             && self.pending_outcome.is_none()
             && !self.recovered_pause
-            && self
-                .state
-                .turn
-                .as_ref()
-                .is_none_or(|t| t.stage == "completed" || t.stage == "cancelled")
+            && self.state.turn.as_ref().is_none_or(|t| {
+                t.stage == "completed" || t.stage == "cancelled" && !t.needs_delegate_recovery()
+            })
     }
     fn snapshot(&self, command: Option<CommandId>) {
         let text = if self.phase == "completed" && !self.storage_failed {
@@ -936,6 +940,7 @@ impl Owner {
                 identity: identity.clone(),
                 permit,
                 tools,
+                agent_writes: self.state.agent_writes.clone(),
                 stop: self.turn_stop.clone(),
                 lease_stop: lease_stop.clone(),
             })
@@ -951,7 +956,11 @@ impl Owner {
         self.turn_stop.cancel();
         self.tools.signal_cancel();
         self.finish_preview("discarded", false);
-        let dismiss_followups = (self.phase == "paused" && self.recovery.is_none())
+        let dismiss_followups = self
+            .state
+            .pending_followups()
+            .any(|m| m.state == "answered")
+            || (self.phase == "paused" && self.recovery.is_none())
             || self
                 .state
                 .turn
@@ -981,7 +990,18 @@ impl Owner {
     }
     fn admit(&mut self, envelope: Envelope) -> Result<()> {
         let command = envelope.command;
-        let status = self.admit_inner(&command);
+        let status = if envelope.running_assignment
+            && (!self.can_act()
+                || self.state.turn.as_ref().is_none_or(|turn| {
+                    matches!(turn.stage.as_str(), "completed" | "cancelled" | "final")
+                })
+                || self.storing.as_ref().is_some_and(|store| {
+                    matches!(store.kind, Kind::Done | Kind::Pause | Kind::Cancel)
+                })) {
+            Ok(PostStatus::StaleTarget)
+        } else {
+            self.admit_inner(&command)
+        };
         if matches!(status, Ok(PostStatus::Accepted))
             && matches!(
                 command.payload,
@@ -1125,6 +1145,7 @@ impl Owner {
                     && let Some(operation) = &self.recovery
                     && self.state.turn.as_ref().is_some_and(|turn| {
                         turn.resumes.len() < 4096
+                            && !turn.needs_delegate_recovery()
                             && turn.recoverable_unknown() == Some(operation.0.as_str())
                     })
                 {
@@ -1426,12 +1447,22 @@ impl Owner {
         Ok(PostStatus::Accepted)
     }
     fn submit(&mut self, workers: &Workers, command: RuntimeCommand) -> Result<()> {
-        if matches!(&command.payload, CommandPayload::Submit(s) | CommandPayload::SubmitImages(s, _) | CommandPayload::SubmitWithRoles(s, _, _) if s.mode.leads())
-            && (self.options.delegate.is_none() || self.options.directory.is_none())
-        {
-            self.reject_pending_submit(&command, "delegation_unavailable");
-            return Ok(());
-        }
+        let lead = matches!(&command.payload, CommandPayload::Submit(s) | CommandPayload::SubmitImages(s, _) | CommandPayload::SubmitWithRoles(s, _, _) | CommandPayload::Handoff(s) if s.mode.leads());
+        let delegate_revision = if lead {
+            if self.options.delegate.is_none() || self.options.directory.is_none() {
+                self.reject_pending_submit(&command, "delegation_unavailable");
+                return Ok(());
+            }
+            match DelegationRevision::for_new_lead(&self.state.configuration.tools) {
+                Ok(revision) => revision,
+                Err(error) => {
+                    self.reject_pending_submit(&command, error);
+                    return Ok(());
+                }
+            }
+        } else {
+            DelegationRevision::V3
+        };
         if self.recovery.is_some() || self.storage_failed {
             self.reject(
                 &command,
@@ -1507,7 +1538,7 @@ impl Owner {
                     internal,
                     receipt.draft.as_ref(),
                     image_content.as_ref(),
-                    DelegationRevision::V2,
+                    delegate_revision,
                 )?;
                 let archived_images = next.archive_history_images()?;
                 let inherited_incomplete_turn = next.input.len() != state.history.len() + 1;
@@ -1595,8 +1626,32 @@ impl Owner {
         self.snapshot(None);
         Ok(())
     }
+    fn active_delegates(&self) -> bool {
+        self.options
+            .delegate_scope
+            .as_ref()
+            .is_some_and(|scope| *scope.active.borrow() != 0)
+    }
     fn advance(&mut self, workers: &Workers) -> Result<()> {
         if !self.initialized || self.storing.is_some() {
+            return Ok(());
+        }
+        // A terminal parent transition closes its dispatch scope. The child owner records any
+        // in-flight effects and settles before the parent advertises completion or a new turn.
+        if self.active_delegates()
+            && (self.cancelling.is_some()
+                || self.pending_pause.is_some()
+                || self.shutting_down
+                || self.storage_failed
+                || self.state.turn.as_ref().is_some_and(|turn| {
+                    turn.stage == "final"
+                        && self.state.pending_followups().next().is_none()
+                        && self.new_followups.is_empty()
+                }))
+        {
+            if let Some(scope) = &self.options.delegate_scope {
+                (scope.cancel)();
+            }
             return Ok(());
         }
         if self.storage_failed {
@@ -1736,6 +1791,44 @@ impl Owner {
             self.auth = Some((identity, AuthTask::SelectGeneration, false));
             self.selecting = Some(command);
             return Ok(());
+        }
+        // A status observation is local. The terminal executor retains both its
+        // workspace and account lease while the journal writer publishes it.
+        if self.can_act()
+            && self
+                .tool
+                .as_ref()
+                .is_some_and(|(_, task)| *task == ToolTask::Execute)
+            && let Some(intent) = self
+                .state
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.intent.as_ref())
+            && intent.name == crate::terminal_host::tools::EXEC
+            && let Some(sample) = self
+                .tools
+                .terminal_monitor()
+                .and_then(|m| m.get(&intent.operation))
+            && let Some((message, status_only)) = self
+                .state
+                .followups
+                .iter()
+                .filter(|m| m.state == "queued")
+                .find_map(|m| {
+                    crate::terminal_host::progress::status_intent(&m.text).map(|only| (m, only))
+                })
+        {
+            let answer = sample.answer(&message.text, intent.arguments.text_field("command")?);
+            let fields = vec![
+                ("command", Json::string(&message.command.0)?),
+                ("observation", sample.to_json()?),
+                (
+                    "status_only",
+                    Json::parse(if status_only { "true" } else { "false" })?,
+                ),
+                ("text", Json::string(&answer)?),
+            ];
+            return self.record(workers, Kind::SideReply, "terminal_status", fields);
         }
         // The helper is already inside its executor, so the parent provider is
         // free. Its tool-free reply can use the same worker and cancel gate.
@@ -1916,10 +2009,15 @@ impl Owner {
                         // A nested runtime acquires its own account lease for each operation.
                         // Holding the parent's lease while waiting on it would deadlock SIWC.
                         let nested = current.receipt.mode.leads()
-                            && current
-                                .intent
-                                .as_ref()
-                                .is_some_and(|i| i.name == crate::tools::delegation::NAME);
+                            && current.intent.as_ref().is_some_and(|i| {
+                                matches!(
+                                    i.name.as_str(),
+                                    crate::tools::delegation::NAME
+                                        | crate::tools::delegation::START
+                                        | crate::tools::delegation::STATUS
+                                        | crate::tools::delegation::STEER
+                                )
+                            });
                         return self.authorize(
                             workers,
                             if nested {
@@ -1972,6 +2070,21 @@ impl Owner {
                 }
             }
             "final" => {
+                if self.state.agent_writes.iter().next().is_some() {
+                    let identity = self.identity()?;
+                    workers
+                        .tool
+                        .as_ref()
+                        .ok_or("tool_worker_closed")?
+                        .try_send(ToolJob::CheckFinal {
+                            identity: identity.clone(),
+                            writers: self.state.agent_writes.clone(),
+                            stop: self.turn_stop.clone(),
+                        })
+                        .map_err(|_| "tool_queue_full")?;
+                    self.tool = Some((identity, ToolTask::CheckFinal));
+                    return Ok(());
+                }
                 self.phase = "finishing".into();
                 self.record(workers, Kind::Done, "done", vec![])
             }
@@ -2195,6 +2308,12 @@ impl Owner {
                 self.snapshot(None);
             }
             Kind::Pause => {
+                if receipt.event().has("agent_write") {
+                    self.recovery = self
+                        .state
+                        .unknown_operation()
+                        .map(|op| OperationId(op.to_owned()));
+                }
                 self.plan_workspace = None;
                 self.phase = "paused".into();
                 self.diagnostic = self
@@ -2452,6 +2571,44 @@ impl Owner {
                 let task = *task;
                 self.tool = None;
                 match result {
+                    Ok(ToolValue::FinalChecked(blocked)) => {
+                        if self.can_act()
+                            && self
+                                .state
+                                .turn
+                                .as_ref()
+                                .is_some_and(|turn| turn.stage == "final")
+                            && self.new_followups.is_empty()
+                            && self.state.pending_followups().next().is_none()
+                        {
+                            if let Some(blocked) = blocked {
+                                self.finish_preview("discarded", false);
+                                if blocked.effects() == Effects::Unknown {
+                                    let detail = Json::parse(
+                                        std::str::from_utf8(blocked.output())
+                                            .map_err(|_| "delegate_receipt")?,
+                                    )?;
+                                    self.record(
+                                        workers,
+                                        Kind::Pause,
+                                        "pause",
+                                        vec![
+                                            (
+                                                "diagnostic",
+                                                Json::string("delegate_effect_unknown")?,
+                                            ),
+                                            ("agent_write", detail),
+                                        ],
+                                    )?;
+                                } else {
+                                    self.pause("agent_still_writing");
+                                }
+                            } else {
+                                self.phase = "finishing".into();
+                                self.record(workers, Kind::Done, "done", vec![])?;
+                            }
+                        }
+                    }
                     Ok(ToolValue::Outcome(value)) => {
                         if self.lease_stop.as_ref().is_some_and(Cancel::cancelled)
                             && !self.turn_stop.cancelled()
@@ -2695,6 +2852,11 @@ impl Owner {
             .as_ref()
             .is_some_and(|(active, task)| active == &identity && *task == ToolTask::Execute)
         {
+            if value.name == crate::terminal_host::tools::EXEC
+                && let Some(monitor) = self.tools.terminal_monitor()
+            {
+                monitor.dispatched(&value.operation.0);
+            }
             Activity::Started(value.clone()).record(&mut self.activity, &mut self.completed_tools);
             self.emit(EventPayload::ToolStarted(value));
         }
@@ -2752,6 +2914,7 @@ impl Owner {
             }
             if self.initialized
                 && closing_mode > 0
+                && !self.active_delegates()
                 && !self.busy()
                 && self.pending_outcome.is_none()
                 && !(self.available() && !self.queued.is_empty() && !self.shutting_down)
@@ -2761,7 +2924,7 @@ impl Owner {
             enum Action {
                 Boot(std::result::Result<Result<Ready>, oneshot::error::RecvError>),
                 Command(Option<Envelope>),
-                Child(Option<ChildLookup>),
+                Child(Option<ChildQuery>),
                 Start(Option<(Identity, Started)>),
                 Complete(Option<Completion>),
                 Preview(std::result::Result<(), watch::error::RecvError>),
@@ -2771,6 +2934,12 @@ impl Owner {
                 value=self.starts.recv()=>Action::Start(value),
                 value=self.mail.cancel.recv()=>Action::Command(value),
                 _=self.closing.wake.notified()=>Action::Wake,
+                _=async {
+                    match self.options.delegate_scope.as_mut() {
+                        Some(scope) => { let _ = scope.active.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                }=>Action::Wake,
                 value=&mut boot,if !self.initialized=>Action::Boot(value),
                 value=self.done.recv()=>Action::Complete(value),
                 value=self.mail.snapshot.recv()=>Action::Command(value),
@@ -2828,7 +2997,22 @@ impl Owner {
                 },
                 Action::Command(Some(value)) => self.admit(value),
                 Action::Command(None) => Err("runtime_mailbox_closed"),
-                Action::Child(Some(lookup)) => {
+                Action::Child(Some(ChildQuery::Assignment { target, reply })) => {
+                    let value = if self.request().as_ref() == Some(&target) && !self.storage_failed
+                    {
+                        AssignmentView::from_state(&self.state).map(|mut view| {
+                            // An actively owned intent is still in flight. Recovery can be required
+                            // only after the owner has lost or received an unknown effect.
+                            view.unknown_operation = self.recovery.as_ref().map(|op| op.0.clone());
+                            view
+                        })
+                    } else {
+                        Err("agent_assignment_unavailable")
+                    };
+                    let _ = reply.send(value);
+                    Ok(())
+                }
+                Action::Child(Some(ChildQuery::Attempt(lookup))) => {
                     let result = self.child_attempt(&lookup);
                     let _ = lookup.reply.send(result);
                     Ok(())

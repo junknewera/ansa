@@ -38,6 +38,11 @@ pub fn generate(request: &Request, stop: &Cancel) -> Result<AdmittedResponse> {
     if stop.cancelled() {
         return Err("offline_cancelled");
     }
+    #[cfg(feature = "frontend-test-adapter")]
+    if let Some(items) = agent_control_fixture::items(request, stop)? {
+        let id = sha256(request.save()?.dump().as_bytes());
+        return orchestration_response(request, &id, items);
+    }
     if let Some(response) = orchestration_fixture(request, stop)? {
         return Ok(response);
     }
@@ -139,6 +144,25 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
     let id = sha256(request.save()?.dump().as_bytes());
     const BLOCKED: &str = "A person needs to be present.";
     if lead
+        && let Some((name, _)) = user
+            .strip_prefix("Use the pinned local skill `")
+            .and_then(|text| text.split_once("` for this request."))
+    {
+        let item = obj(vec![
+            ("type", s("function_call")),
+            ("id", s(&format!("item_{}", &id[..24]))),
+            ("call_id", s(&format!("orch_skill_{}", &id[..24]))),
+            ("namespace", s("omh")),
+            ("name", s("read_skill")),
+            (
+                "arguments",
+                s(&serde_json::json!({"name": name}).to_string()),
+            ),
+            ("status", s("completed")),
+        ]);
+        return orchestration_response(request, &id, vec![item]).map(Some);
+    }
+    if lead
         && matches!(
             user,
             "ORCHESTRATION_DIRECT_FIXTURE" | "ORCHESTRATION_DIRECT_BLOCKED_FIXTURE"
@@ -157,7 +181,7 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
         };
         if matches!(
             crate::tools::delegation::Revision::advertised(&request.tools)?,
-            crate::tools::delegation::Revision::V2
+            crate::tools::delegation::Revision::V2 | crate::tools::delegation::Revision::V3
         ) {
             arguments["read_paths"] = serde_json::json!([]);
         }
@@ -282,6 +306,13 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
             "Offline fixture edit complete.".to_owned()
         },
         None if inline => "DIRECT_SIDE_ANSWER".to_owned(),
+        None if lead && let Some(result) = last.filter(|item| {
+            item.text_field("type") == Ok("function_call_output")
+                && item.text_field("call_id").is_ok_and(|call| call.starts_with("orch_skill_"))
+        }) => {
+            let skill = Json::parse(result.text_field("output")?)?;
+            format!("Read the pinned local skill {}.", skill.text_field("name")?)
+        },
         None if lead && let Some(outcome) = request.input.iter().rev().find(|item| {
             item.text_field("type") == Ok("function_call_output")
                 && item.text_field("call_id").is_ok_and(|call| call.starts_with("orch_delegate_"))
@@ -547,3 +578,6 @@ pub fn compact(request: &Request, stop: &Cancel) -> Result<CompactedContext> {
         ]),
     )
 }
+
+#[cfg(feature = "frontend-test-adapter")]
+mod agent_control_fixture;

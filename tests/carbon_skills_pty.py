@@ -208,12 +208,45 @@ def inline_skills(binary):
             assert accepted["next"]["input"][-1] == {"role": "user", "content": prompt}
 
 
+def orchestrated_skills(binary):
+    for plus in (False, True):
+        with tempfile.TemporaryDirectory(prefix="ansa-lead-skill-", dir="/tmp") as directory:
+            root = Path(directory)
+            home, cwd = roots(root)
+            folder = home / ".ansa/skills/route"
+            for parent in (home / ".ansa", folder.parent, folder):
+                parent.mkdir(mode=0o700)
+            source = folder / "SKILL.md"
+            source.write_text("---\nname: route\ndescription: Route this request\n---\nRead the arguments.")
+            source.chmod(0o600)
+            with carbon(binary, root, home, cwd) as screen:
+                screen.send(b"\t" * (3 if plus else 2))
+                mode = "Orchestrate+" if plus else "Orchestrate"
+                until(screen, lambda _: mode in screen.vt.line(-2), f"{mode} selected")
+                source.write_text(source.read_text().replace("Read the arguments.", "Use changed bytes."))
+                local(screen, "/route kkds")
+                until(screen, lambda _: any(row["kind"] == "done" for row in records(root))
+                      and "Read the pinned local skill route." in body(screen),
+                      f"{mode} completed the pinned slash skill")
+                rows = records(root)
+                accepted, = [row for row in rows if row["kind"] == "accepted"]
+                assert accepted["orchestration_lead"] and bool(accepted.get("orchestration_plus")) == plus
+                assert "call read_skill with name `route`" in accepted["text"]
+                assert accepted["text"].endswith("User task: kkds")
+                intent, = [row["invocation"] for row in rows if row["kind"] == "intent"]
+                result, = [row["result"] for row in rows if row["kind"] == "outcome"]
+                assert intent["name"] == "read_skill" and result["operation"] == intent["operation"]
+                skill = json.loads(result["output"])
+                assert skill["name"] == "route" and skill["body"] == "Read the arguments.", skill
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path, help="already built ansa executable")
     args = parser.parse_args()
     skill_and_attachment(args.binary.resolve())
     inline_skills(args.binary.resolve())
+    orchestrated_skills(args.binary.resolve())
     print("PASS: Carbon skill completion, highlighting, multiple skills, attachments, and pinned reopen")
 
 

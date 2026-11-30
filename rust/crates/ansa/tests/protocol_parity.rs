@@ -27,7 +27,13 @@ pub(crate) mod output_spool;
 mod process {
     pub(crate) use super::{git, output_spool};
 }
-pub use ansa::{auth, orchestration, terminal_host};
+pub use ansa::{auth, orchestration};
+#[path = "../src/terminal_host"]
+mod terminal_host {
+    pub use ansa::terminal_host::{acquire_workspace_writer, protocol};
+    #[allow(dead_code)] // Protocol tests do not start foreground commands.
+    pub(crate) mod progress;
+}
 #[path = "../src/config/mod.rs"]
 #[allow(dead_code)]
 pub mod config;
@@ -42,6 +48,7 @@ mod frontend {
 pub mod transcript;
 mod session {
     pub use crate::transcript;
+    pub use ansa::session::Result;
     pub use ansa::session::catalog;
     pub use ansa::session::state;
 }
@@ -969,6 +976,78 @@ fn streaming_preview_emits_ordered_utf8_and_cancels_before_next_event() {
         assert!(seen.lock().unwrap().is_empty());
         assert!(stream.finish().is_err());
     }
+}
+
+#[test]
+fn siwc_child_preserves_public_tool_commentary_without_completing_the_report() {
+    let request = request().with_final_format(Some(provider::structured::FinalFormat::ChildResult));
+    let mut events = fixture_events("round1.sse");
+    let message = Json::parse(r#"{"type":"message","id":"comment","role":"assistant","phase":"commentary","status":"completed","content":[{"type":"output_text","text":"Checking the build."}]}"#).unwrap();
+    let added = with(&message, "status", Json::string("in_progress").unwrap());
+    events[1] = with(
+        &events[1],
+        "item",
+        with(&added, "content", Json::array(vec![]).unwrap()),
+    );
+    events[2] = with(&events[2], "item", message.clone());
+    let last = events.last_mut().unwrap();
+    let reply = last.field("response").unwrap();
+    let mut output = reply.field("output").unwrap().elements().unwrap().to_vec();
+    output[0] = message.clone();
+    let reply = with(reply, "output", Json::array(output).unwrap());
+    let format = request.json().unwrap().field("text").unwrap().clone();
+    *last = with(last, "response", with(&reply, "text", format));
+    let mut stream = provider::responses::ResponseStream::for_siwc(
+        request,
+        Limits::default(),
+        None,
+        None,
+        |_| {},
+    );
+    stream.feed(&wire(&events)).unwrap();
+    let admitted = stream.finish().unwrap();
+    assert_eq!(admitted.items()[0].value(), &message);
+    assert_eq!(admitted.calls()[0].name, "get_test_value");
+    assert_eq!(admitted.child_result(), Err("child_result_not_final"));
+}
+
+#[test]
+fn conversation_preview_streams_only_the_public_summary_before_item_completion() {
+    let events = fixture_events("reasoning-text.sse");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = seen.clone();
+    let mut stream = provider::responses::ResponseStream::for_siwc(
+        request(),
+        Limits::default(),
+        Some(Box::new(move |text| {
+            output.lock().unwrap().push(text.to_owned())
+        })),
+        None,
+        |_| panic!("unexpected event"),
+    )
+    .with_public_summaries(true);
+    let bytes = wire(&events);
+    let private_end = wire(&events[..5]).len();
+    let public_end = wire(&events[..6]).len();
+    stream.feed(&bytes[..private_end]).unwrap();
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "private delta became public"
+    );
+    stream.feed(&bytes[private_end..public_end]).unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["Reasoning summary · public summary"]
+    );
+    stream.feed(&bytes[public_end..]).unwrap();
+    let _ = stream.finish().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "Reasoning summary · public summary",
+            "Reasoning summary · public summary\n\nFinal answer",
+        ]
+    );
 }
 
 #[test]

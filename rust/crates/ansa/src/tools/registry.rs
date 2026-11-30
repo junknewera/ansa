@@ -92,6 +92,7 @@ pub struct Registry {
 }
 #[derive(Clone)]
 struct BoundOwner {
+    monitor: crate::terminal_host::progress::Monitor,
     session: String,
     directory: PathBuf,
     signal_cancel: Arc<dyn Fn() + Send + Sync>,
@@ -134,6 +135,7 @@ impl Registry {
         signal_cancel: Arc<dyn Fn() + Send + Sync>,
         plan_ready: Arc<dyn Fn() -> bool + Send + Sync>,
         begin_turn: Arc<dyn Fn() + Send + Sync>,
+        monitor: crate::terminal_host::progress::Monitor,
     ) -> Result<(), &'static str> {
         if !crate::provider::contracts::valid_id(session)
             || !directory.is_absolute()
@@ -143,6 +145,7 @@ impl Registry {
             return Err("tool_owner_binding");
         }
         self.owner = Some(BoundOwner {
+            monitor,
             session: session.to_owned(),
             directory: directory.to_path_buf(),
             signal_cancel,
@@ -151,6 +154,10 @@ impl Registry {
         });
         Ok(())
     }
+    pub(super) fn has_tool_slot(&self) -> bool {
+        self.definitions.len() < Advertisement::MAX_BASE_TOOLS
+    }
+
     pub fn register(&mut self, d: Definition) -> Result<(), &'static str> {
         self.register_with_policy(d, Policy::default())
     }
@@ -159,7 +166,7 @@ impl Registry {
         d: Definition,
         policy: Policy,
     ) -> Result<(), &'static str> {
-        if self.definitions.len() >= 64
+        if !self.has_tool_slot()
             || d.descriptor.name.is_empty()
             || d.descriptor.name.len() > 64
             || !d
@@ -236,23 +243,37 @@ impl Snapshot {
         let advertisement = super::delegation::advertise(&self.advertisement, revision)?;
         let base = self.advertisement.clone();
         let mut definitions = self.definitions.clone();
-        definitions.push(Definition {
-            descriptor: advertisement
-                .descriptors
-                .last()
-                .expect("added delegate")
-                .clone(),
-            validator: Arc::new(move |args| {
-                super::delegation::assignment(args, &base, revision).is_ok()
-            }),
-            executor: Arc::new(|_| Outcome::not_started()),
-        });
         let mut policies = self.policies.clone();
-        policies.push(Policy {
-            invoke: Some(invoke),
-            requires_journal: true,
-            ..Policy::default()
-        });
+        for descriptor in &advertisement.descriptors[base.descriptors.len()..] {
+            use super::delegation;
+            let name = descriptor.name.clone();
+            let base = base.clone();
+            definitions.push(Definition {
+                descriptor: descriptor.clone(),
+                validator: Arc::new(move |args| match name.as_str() {
+                    delegation::START | delegation::NAME => {
+                        delegation::assignment(args, &base, revision).is_ok()
+                    }
+                    command => {
+                        args.text_field("agent_id")
+                            .is_ok_and(crate::provider::contracts::valid_id)
+                            && match command {
+                                delegation::STATUS => args.usize_field("cursor").is_ok(),
+                                delegation::STEER => args.text_field("text").is_ok_and(|text| {
+                                    !text.trim().is_empty() && Json::text_fits_frame(text)
+                                }),
+                                _ => false,
+                            }
+                    }
+                }),
+                executor: Arc::new(|_| Outcome::not_started()),
+            });
+            policies.push(Policy {
+                invoke: Some(invoke.clone()),
+                requires_journal: true,
+                ..Policy::default()
+            });
+        }
         Ok(Arc::new(Self {
             advertisement,
             definitions,
@@ -275,15 +296,7 @@ impl Snapshot {
                 .definitions
                 .iter()
                 .position(|definition| definition.descriptor.name == descriptor.name)?;
-            let mut definition = self.definitions[index].clone();
-            if definition.descriptor != *descriptor {
-                let legacy =
-                    crate::process::output_spool::legacy_descriptor(&definition.descriptor)
-                        .or_else(|| super::edit::legacy_descriptor(&definition.descriptor))
-                        .or_else(|| super::search::legacy_descriptor(&definition.descriptor))
-                        .filter(|legacy| legacy == descriptor)?;
-                definition.descriptor = legacy;
-            }
+            let definition = self.saved_definition(index, descriptor)?;
             registry
                 .register_with_policy(definition, self.policies[index].clone())
                 .ok()?;
@@ -291,6 +304,20 @@ impl Snapshot {
         let subset = registry.snapshot();
         (subset.advertisement == *saved).then_some(subset)
     }
+    fn saved_definition(&self, index: usize, descriptor: &Descriptor) -> Option<Definition> {
+        let mut definition = self.definitions[index].clone();
+        if definition.descriptor != *descriptor {
+            let legacy = crate::process::output_spool::legacy_descriptor(&definition.descriptor)
+                .or_else(|| super::edit::legacy_descriptor(&definition.descriptor))
+                .or_else(|| {
+                    super::search::legacy_descriptor(&definition.descriptor, &descriptor.revision)
+                })
+                .filter(|legacy| legacy == descriptor)?;
+            definition.descriptor = legacy;
+        }
+        Some(definition)
+    }
+
     pub fn requires_journal(&self) -> bool {
         self.policies.iter().any(|p| p.requires_journal)
     }
@@ -311,14 +338,9 @@ impl Snapshot {
             if !self.policies[index].read_only {
                 continue;
             }
-            if self.definitions[index].descriptor != *descriptor {
-                return None;
-            }
+            let definition = self.saved_definition(index, descriptor)?;
             registry
-                .register_with_policy(
-                    self.definitions[index].clone(),
-                    self.policies[index].clone(),
-                )
+                .register_with_policy(definition, self.policies[index].clone())
                 .ok()?;
         }
         Some(registry.snapshot().advertisement.clone())
@@ -352,6 +374,10 @@ impl Snapshot {
     }
     pub fn advertisement(&self) -> &Advertisement {
         &self.advertisement
+    }
+
+    pub(crate) fn terminal_monitor(&self) -> Option<&crate::terminal_host::progress::Monitor> {
+        self.owner.as_ref().map(|bound| &bound.monitor)
     }
 
     pub(crate) fn owner_matches(&self, session: &str, directory: Option<&Path>) -> bool {

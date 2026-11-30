@@ -880,6 +880,9 @@ fn main() {
     if let Some(result) = ansa::process::supervisor::private_entry(&args) {
         std::process::exit(if result.is_ok() { 0 } else { 125 });
     }
+    if args.get(1).is_some_and(|v| v == "--offline") {
+        std::process::exit(ansa::frontend::app::dispatch(&args[1..]).unwrap_or(1));
+    }
     if args.get(1).is_some_and(|v| v == "--frontend-fixture") {
         let result = if args.len() == 4 || args.len() == 5 && args[3] == "siwc-carbon" {
             fixture(

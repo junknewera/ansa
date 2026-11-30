@@ -9,6 +9,7 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 pub(crate) struct Envelope {
+    pub running_assignment: bool,
     pub command: RuntimeCommand,
     pub reply: oneshot::Sender<Result<PostStatus>>,
 }
@@ -18,13 +19,20 @@ pub(crate) struct ChildLookup {
     pub submit: Submit,
     pub reply: oneshot::Sender<Result<ChildAttempt>>,
 }
+pub(crate) enum ChildQuery {
+    Attempt(ChildLookup),
+    Assignment {
+        target: RequestId,
+        reply: oneshot::Sender<Result<AssignmentView>>,
+    },
+}
 pub(crate) struct Mailboxes {
     pub submits: mpsc::Receiver<Envelope>,
     pub cancel: mpsc::Receiver<Envelope>,
     pub snapshot: mpsc::Receiver<Envelope>,
     pub resume: mpsc::Receiver<Envelope>,
     pub transcript: mpsc::Receiver<Envelope>,
-    pub child: mpsc::Receiver<ChildLookup>,
+    pub child: mpsc::Receiver<ChildQuery>,
 }
 pub(crate) struct Closing {
     pub mode: AtomicU8,
@@ -32,6 +40,7 @@ pub(crate) struct Closing {
 }
 #[derive(Clone)]
 pub struct Handle {
+    pub(crate) terminal_monitor: Option<crate::terminal_host::progress::Monitor>,
     pub(crate) session: SessionId,
     pub(crate) incarnation: RuntimeIncarnation,
     submits: mpsc::Sender<Envelope>,
@@ -39,7 +48,7 @@ pub struct Handle {
     snapshot: mpsc::Sender<Envelope>,
     resume: mpsc::Sender<Envelope>,
     transcript: mpsc::Sender<Envelope>,
-    child: mpsc::Sender<ChildLookup>,
+    child: mpsc::Sender<ChildQuery>,
     pub(crate) closing: Arc<Closing>,
     pub(crate) outbox: Arc<Outbox>,
     pub(crate) gate: Arc<Gate>,
@@ -57,6 +66,7 @@ impl Handle {
         let (_, ready) = watch::channel(Some(Ok(())));
         (
             Self {
+                terminal_monitor: None,
                 session: "test-session".into(),
                 incarnation: "test-incarnation".into(),
                 submits,
@@ -99,6 +109,20 @@ impl Handle {
         }
     }
     pub async fn post(&self, command: RuntimeCommand) -> Result<PostStatus> {
+        self.post_control(command, false).await
+    }
+    /// A closed direct assignment must never be restarted by a late clarification.
+    pub(crate) async fn steer_assignment(&self, command: RuntimeCommand) -> Result<PostStatus> {
+        if !matches!(command.payload, CommandPayload::Steer(_)) {
+            return Err("steer_contract");
+        }
+        self.post_control(command, true).await
+    }
+    async fn post_control(
+        &self,
+        command: RuntimeCommand,
+        running_assignment: bool,
+    ) -> Result<PostStatus> {
         validate_command(&command)?;
         if command.incarnation != self.incarnation {
             return Ok(PostStatus::StaleIncarnation);
@@ -128,7 +152,11 @@ impl Handle {
             | CommandPayload::SetAutocompact(_) => &self.submits,
         };
         let (reply, receiver) = oneshot::channel();
-        match sender.try_send(Envelope { command, reply }) {
+        match sender.try_send(Envelope {
+            command,
+            reply,
+            running_assignment,
+        }) {
             Ok(()) => receiver.await.unwrap_or(Ok(PostStatus::Closed)),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(PostStatus::QueueFull),
             Err(mpsc::error::TrySendError::Closed(_)) => Ok(PostStatus::Closed),
@@ -156,16 +184,25 @@ impl Handle {
         }
         let (reply, result) = oneshot::channel();
         self.child
-            .try_send(ChildLookup {
+            .send(ChildQuery::Attempt(ChildLookup {
                 command,
                 turn,
                 submit,
                 reply,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => "child_lookup_busy",
-                mpsc::error::TrySendError::Closed(_) => "runtime_closed",
-            })?;
+            }))
+            .await
+            .map_err(|_| "runtime_closed")?;
+        result.await.map_err(|_| "runtime_closed")?
+    }
+    pub(crate) async fn assignment_view(&self, target: RequestId) -> Result<AssignmentView> {
+        if self.closing.mode.load(Ordering::Acquire) != 0 {
+            return Err("runtime_closed");
+        }
+        let (reply, result) = oneshot::channel();
+        self.child
+            .send(ChildQuery::Assignment { target, reply })
+            .await
+            .map_err(|_| "runtime_closed")?;
         result.await.map_err(|_| "runtime_closed")?
     }
     pub fn close_input(&self) {
@@ -219,6 +256,7 @@ impl Runtime {
         let (ready_sender, ready) = watch::channel(None);
         let (finish_sender, finished) = watch::channel(false);
         let handle = Handle {
+            terminal_monitor: tools.terminal_monitor().cloned(),
             session: session.clone(),
             incarnation: incarnation.clone(),
             submits,
@@ -346,6 +384,39 @@ mod tests {
     use std::{future::Future, task::Poll};
 
     #[tokio::test(flavor = "current_thread")]
+    async fn an_observation_cannot_fail_the_assignment_workers_receipt() {
+        let (handle, mut actor) = Handle::test_channels();
+        let mut observation = Box::pin(handle.assignment_view("request".into()));
+        let mut receipt = Box::pin(handle.child_attempt(
+            "assignment".into(),
+            "task".into(),
+            Submit {
+                text: "read".into(),
+                mode: AgentMode::Plan,
+            },
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(observation.as_mut().poll(cx).is_pending());
+            assert!(receipt.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let ChildQuery::Assignment { reply, .. } = actor.child.try_recv().unwrap() else {
+            panic!("expected the observation in the sole mailbox slot");
+        };
+        let _ = reply.send(Err("observation_served"));
+        assert!(matches!(observation.await, Err("observation_served")));
+        let owner = async {
+            let Some(ChildQuery::Attempt(query)) = actor.child.recv().await else {
+                panic!("the worker receipt must wait for an available slot");
+            };
+            let _ = query.reply.send(Err("receipt_served"));
+        };
+        let (answer, ()) = tokio::join!(receipt, owner);
+        assert!(matches!(answer, Err("receipt_served")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn full_cancel_slot_never_acknowledges_an_unaccepted_request() {
         let (submits, _) = mpsc::channel(1);
         let (cancel, mut receiver) = mpsc::channel(1);
@@ -355,6 +426,7 @@ mod tests {
         let (child, _) = mpsc::channel(1);
         let (_, ready) = watch::channel(Some(Ok(())));
         let handle = Handle {
+            terminal_monitor: None,
             session: "session".into(),
             incarnation: "incarnation".into(),
             submits,

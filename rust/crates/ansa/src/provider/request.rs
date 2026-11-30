@@ -29,6 +29,9 @@ pub struct Advertisement {
     pub revision: String,
     pub descriptors: Vec<Descriptor>,
 }
+impl Advertisement {
+    pub(crate) const MAX_BASE_TOOLS: usize = 64;
+}
 #[derive(Debug, Clone)]
 pub struct Request {
     pub binding: Binding,
@@ -88,7 +91,11 @@ impl Request {
             || epoch.id.len() > 256
             || !epoch.exact_state.is_object()
             || tools.revision.is_empty()
-            || tools.descriptors.len() > 64
+            || tools.descriptors.len() > Advertisement::MAX_BASE_TOOLS
+                && (epoch.exact_state.text_field("purpose") != Ok("orchestration_lead")
+                    || epoch.exact_state.text_field("tools_revision")
+                        != Ok(tools.revision.as_str())
+                    || !crate::tools::delegation::fits_lead_catalogue(&tools))
             || input.len() > Self::MAX_ITEMS
         {
             return Err("request_context");

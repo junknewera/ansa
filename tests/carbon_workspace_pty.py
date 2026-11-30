@@ -1104,7 +1104,7 @@ def completion_and_help(screen, root, cwd):
     labels = [row[1] for row in command_rows]
     expected = {"/model", "/effort", "/login", "/theme", "/files", "/agents", "/sessions",
                 "/new", "/fork", "/btw", "/plan", "/copy", "/help", "/exit", "/autocompact",
-                "/orchestrate", "/orchestrate+", "/skills", "/mcp", "/hooks"}
+                "/orchestrate", "/orchestrate+", "/skills", "/mcp", "/hooks", "/steer"}
     assert set(labels) == expected and len(labels) == len(expected), "help does not give each command its own row"
     assert all(not re.search(r"\s{2,}/[a-z]+", row[2]) for row in command_rows), "help packed another command column into a row"
     assert not {"/run", "/pr"} & set(labels), "a removed command remains advertised"
@@ -1396,6 +1396,88 @@ def session_agent_titles_restart(screen, root, cwd):
     ), "ordinary Work lost the proposed plans or the synthesis"
     restarted.result = restarted.finish(signal.SIGTERM)
     assert restarted.result["exit"] == 143 and restarted.result["termios_restored"] and restarted.result["flags_restored"], restarted.result
+    return "normal"
+
+
+def async_agent_steering(screen, root, cwd):
+    (cwd / "first.txt").write_text("FIRST_CONTENT\n")
+    (cwd / "second.txt").write_text("SECOND_CONTENT\n")
+    hold = cwd / "hold-child-response"
+    hold.touch()
+    local(screen, "/orchestrate ASYNC_AGENT_FIXTURE")
+    until(screen, lambda frame: "LEAD_SAW_FIRST_RESULT" in frame,
+          "lead saw the public update and file result before the helper finished", timeout=12)
+    sessions = root / "home/.ansa/sessions"
+    child, = [path for path in sessions.iterdir()
+              if json.loads((path / "info.json").read_text()).get("kind") == "agent"]
+    agent = child.name
+    def child_records():
+        return session_cases.decode({p.name: p.read_bytes() for p in child.glob("part-*.log")})
+    assert not any(event["kind"] == "done" for event in child_records())
+    assert f"/steer {agent}" in visible(screen)
+    local(screen, "/steer unknown-agent Read second.txt now.")
+    until(screen, lambda frame: "not running in this conversation" in frame, "foreign helper ID rejected")
+    screen.send(b"\x15")
+    local(screen, f"/steer {agent} Read second.txt now.")
+    until(screen, lambda frame: f"Sent to {agent}" in frame, "main chat shows durable enqueue")
+    assert [e["text"] for e in child_records() if e["kind"] == "queued"] == [
+        "Keep the first file unchanged.", "Read second.txt now."]
+    hold.unlink()
+    until(screen, lambda frame: f"Delivered to {agent}" in frame, "main chat shows delivery")
+    until(screen, lambda frame: "LEAD_CONFIRMED_STEERED_RESULT" in frame and completed(root, "ASYNC_AGENT_FIXTURE"),
+          "lead receives the same helper's terminal report", timeout=12)
+    events = child_records()
+    accepted, = [e for e in events if e["kind"] == "accepted"]
+    delivered, = [i for i,e in enumerate(events) if e["kind"] == "steered"]
+    assert events[delivered]["turn"] == accepted["turn"]
+    assert all(e["target"] == accepted["request"] for e in events if e["kind"] == "queued")
+    user = [i.get("content") for i in events[delivered]["next"]["input"] if i.get("role") == "user"]
+    assert user[-2:] == ["Keep the first file unchanged.", "Read second.txt now."]
+    reads = [(i,e["invocation"]["arguments"]["path"]) for i,e in enumerate(events) if e["kind"] == "intent"]
+    assert [path for _,path in reads] == ["first.txt", "second.txt"] and reads[0][0] < delivered < reads[1][0]
+    local(screen, f"/steer {agent} Already finished")
+    until(screen, lambda frame: "not running in this conversation" in frame, "completed helper stays finished")
+    screen.send(b"\x15")
+    assert len([e for e in child_records() if e["kind"] == "queued"]) == 2
+    parent = json.loads((child / "info.json").read_text())["parent"]
+    local(screen, "/exit")
+    assert screen.finish()["exit"] == 0
+    restored = start(screen.child.args[0], root, root / "home", cwd, argv_extra=("--session", parent))
+    screen.additional_screens = [("archived-helper", restored)]
+    local(restored, f"/orchestrate ASYNC_AGENT_REOPEN {agent}")
+    until(restored, lambda frame: "ARCHIVED_AGENT_CONFIRMED" in frame,
+          "agent_status reads the saved report by ID after restart")
+    assert len(list(sessions.iterdir())) == 2 and events == child_records()
+    local(restored, "/exit")
+    assert restored.finish()["exit"] == 0
+    return "normal"
+
+
+def async_agent_lifecycle(screen, root, cwd, scenario):
+    (cwd / "first.txt").write_text("FIRST_CONTENT\n")
+    (cwd / "hold-child-response").touch()
+    (cwd / "hold-parent-response").touch()
+    prompt = {"early-final": "ASYNC_AGENT_EARLY_FINAL", "pause": "ASYNC_AGENT_FAILURE"}.get(scenario, "ASYNC_AGENT_HOLD")
+    local(screen, f"/orchestrate {prompt}")
+    until(screen, lambda _: (cwd / "child-received-first-result").exists(), "helper is inside a held response")
+    sessions = root / "home/.ansa/sessions"
+    child, = [path for path in sessions.iterdir() if json.loads((path / "info.json").read_text()).get("kind") == "agent"]
+    parent = sessions / json.loads((child / "info.json").read_text())["parent"]
+    def events(path):
+        return session_cases.decode({part.name: part.read_bytes() for part in path.glob("part-*.log")})
+    if scenario == "cancel":
+        screen.send(b"\x03")
+    if scenario == "exit":
+        assert screen.finish(signal.SIGTERM)["exit"] == 143
+    else:
+        terminal = {"early-final":"done", "pause":"pause", "cancel":"cancel"}[scenario]
+        until(screen, lambda _: any(row["kind"] == terminal for row in events(parent)),
+              f"parent records {terminal} after the active helper settles")
+    rows = events(child)
+    assert any(row["kind"] in ("cancel", "pause") for row in rows), rows[-1]["kind"]
+    assert [row["invocation"]["arguments"]["path"] for row in rows if row["kind"] == "intent"] == ["first.txt"]
+    if scenario != "early-final": return "signal"
+    local(screen, "/exit")
     return "normal"
 
 
@@ -2391,6 +2473,202 @@ def siwc_direct_edit_check(screen, root, cwd):
     return "normal"
 
 
+def siwc_shell_colors(screen, root, cwd):
+    from carbon_visual_pty import StyledTerminal
+
+    screen.vt = StyledTerminal(100, 32)
+    (cwd / "src").mkdir()
+    (cwd / "src/sample").write_text('строка $ git status\n')
+    subprocess.run(["git", "init", "-q"], cwd=cwd, check=True)
+    for prompt in ("TEST_EXEC_COLOR_GIT", "TEST_EXEC_COLOR_PIPE", "TEST_EXEC_HISTORY"):
+        until(screen, lambda _: ready(screen, "gpt-6.2-sol")
+              and "Ctrl+C stop" not in screen.vt.line(-2), "ready for " + prompt)
+        screen.send(prompt + "\r")
+        until(screen, lambda _: completed(root, prompt), "ran " + prompt)
+
+    open_activity(screen)
+    screen.send("s")
+    until(screen, lambda frame: "SHELL_HISTORY_60" in frame, "live shell output")
+    at = len(screen.raw)
+    screen.resize(24, 42)
+    screen.vt = StyledTerminal(24, 42)
+    screen.wait(b"\x1b[H\x1b[2J", since=at)
+    until(screen, lambda frame: "SHELL_HISTORY_60" in frame and "Shell" in frame,
+          "shell resized to a narrow viewport")
+    screen.send(b"\x1b[5~" * 10)
+
+    def glyphs():
+        vt = screen.vt
+        return [(ch, vt.attrs[row][col], row) for row in range(3, vt.rows - 5)
+                for col, ch in enumerate(vt.cells[row]) if ch.strip()]
+
+    def compact():
+        return "".join(ch for ch, _, _ in glyphs())
+
+    # Ignore cell wrapping when locating tokens. Read their actual colors and
+    # rows from the VT; the terminal prompt itself can have different widths.
+    pipe = 'rg-n"строка"src|head'
+    until(screen, lambda _: pipe in compact() and compact().count("$gitstatus") >= 2,
+          "old commands and prompt-like output visible in narrow shell history")
+    letters = glyphs()
+    text = compact()
+    git_start = text.index("$gitstatus")
+    git = letters[git_start + 1][1]
+    argument = letters[git_start + 4][1]
+    start = text.index(pipe)
+    flag = letters[start + 2][1]
+    assert letters[start][1] == git and git[2]
+    assert letters[start + 5][1] == argument
+    operator = letters[start + pipe.index('|')][1]
+    assert len({git[0], argument[0], flag[0], operator[0]}) == 4
+    head = letters[start + pipe.index('head'):start + len(pipe)]
+    assert all(style == git for _, style, _ in head)
+    assert head[-1][2] > letters[start][2], "the pipeline should wrap"
+    # Real output contains exactly the same prompt-looking text as the echo.
+    fake = letters[text.rindex("$gitstatus") + 1]
+    assert fake[2] > letters[start][2] and fake[1][0] != git[0] and not fake[1][2]
+
+    screen.send(b"\x1b[6~" * 10)
+    until(screen, lambda frame: "SHELL_HISTORY_60" in frame, "return to live output")
+    screen.resize(100, 32)
+    screen.vt = StyledTerminal(100, 32)
+    until(screen, lambda frame: "SHELL_HISTORY_60" in frame, "regular width restored")
+    screen.send("a")
+    until(screen, lambda _: activity_open(screen), "return to Activity")
+    close_activity(screen)
+    local(screen, "/exit")
+    return "normal"
+
+
+def siwc_public_progress(screen, root, cwd, build=True):
+    fixture = root / "public-progress"
+    source = Path(__file__).parent / "fixtures/reasoning-text.sse"
+    events = [json.loads(line.removeprefix("data: ")) for line in source.read_text().splitlines() if line]
+    model = "gpt-6.2-sol"
+    events[0]["response"]["model"] = model
+    events[-1]["response"]["model"] = model
+    message = "Starting the fixture build."
+    if build:
+        for event in (events[11], events[12]):
+            event["item"]["phase"] = "commentary"
+        events[12]["item"]["content"][0]["text"] = message
+        call = {"type": "function_call", "id": "item-run", "call_id": "run-build", "namespace": "omh",
+                "name": "terminal_exec", "arguments": json.dumps({"command": "sh build.sh"}), "status": "completed"}
+        terminal = events.pop()
+        terminal["response"]["output"] = [events[10]["item"], events[12]["item"], call]
+        events.extend([{"type": "response.output_item.added", "output_index": 2,
+                        "item": {**call, "arguments": "", "status": "in_progress"}},
+                       {"type": "response.output_item.done", "output_index": 2, "item": call}, terminal])
+
+    def wire(rows):
+        return [f"data: {json.dumps({**row, 'sequence_number': i})}\n\n" for i, row in enumerate(rows)]
+
+    first = fixture / "0"
+    first.mkdir(parents=True)
+    fragments = wire(events)
+    for stage, frames in [("start", fragments[:5]), ("summary", fragments[5:6]), ("end", fragments[6:])]:
+        (first / stage).write_text("".join(frames))
+    for stage in ["start", "summary"]:
+        (first / f"hold-{stage}").touch()
+
+    second = fixture / "1"
+    second.mkdir()
+    answer = "Fixture build passed." if build else "Review complete."
+    plain = source.with_name("round2.sse").read_text().replace("gpt-6.1-sol", model)
+    plain = plain.replace("OMH_TOOL_OK:OMH_FIXED_VALUE_42", answer)
+    created, rest = plain.split("\n\n", 1)
+    (second / "start").write_text(created + "\n\n")
+    (second / "summary").touch()
+    (second / "end").write_text(rest)
+    if build:
+        (cwd / "build.sh").write_text("touch started\nwhile [ ! -f finish ]; do sleep .05; done\nprintf 'OK\\n'\n")
+    else:
+        (second / "hold-start").touch()
+
+    until(screen, lambda _: ready(screen, model), "progress fixture ready")
+    local(screen, "/agents")
+    until(screen, lambda _: agents_open(screen), "Agents remains open for this task")
+    prompt = "Build the fixture." if build else "Review the fixture."
+    screen.send(prompt + "\r")
+
+    def chat():
+        return "\n".join(line.partition("│")[0] for line in body(screen).splitlines())
+
+    until(screen, lambda _: re.search(r"waiting for model · [1-9]\d* s", chat()), "silent provider with elapsed time")
+    assert "summary" not in chat().lower() and agents_open(screen)
+    (first / "hold-start").unlink()
+    until(screen, lambda _: "public summary" in chat(), "public delta appears before item completion")
+    assert not (cwd / "started").exists() and not any(row["kind"] == "response" for row in records(root))
+    (first / "hold-summary").unlink()
+    if build:
+        until(screen, lambda _: (cwd / "started").exists() and message in chat()
+              and re.search(r"Run sh build.sh.*running", chat()), "commentary and the live build in main chat")
+        assert agents_open(screen) and "public summary" in chat()
+        (cwd / "finish").touch()
+    final = answer if build else "Final answer"
+    until(screen, lambda _: completed(root, prompt) and final in chat(), "final answer in main chat")
+    assert agents_open(screen) and "public summary" in chat()
+    assert b"synthetic private text" not in screen.raw and b"synthetic-opaque" not in screen.raw
+    rows = records(root)
+    calls = [row["invocation"]["name"] for row in rows if row["kind"] == "intent"]
+    assert calls == (["terminal_exec"] if build else [])
+    if build:
+        (result,) = [json.loads(row["result"]["output"]) for row in rows if row["kind"] == "outcome"]
+        assert result["exit_code"] == 0 and result["output"] == "OK\n"
+    else:
+        plain_prompt = "Check the result."
+        screen.send(plain_prompt + "\r")
+
+        def plain_chat():
+            return chat().rpartition(plain_prompt)[2]
+
+        until(screen, lambda _: re.search(r"waiting for model · [1-9]\d* s", plain_chat()), "provider with no summary")
+        assert "summary" not in plain_chat().lower() and agents_open(screen)
+        (second / "hold-start").unlink()
+        until(screen, lambda _: completed(root, plain_prompt) and answer in plain_chat(), "plain final answer")
+        assert "summary" not in plain_chat().lower() and agents_open(screen)
+    local(screen, "/exit")
+    return "normal"
+
+
+def siwc_terminal_progress(screen, root, cwd):
+    (cwd / "build-fixture.sh").write_text(
+        "printf 'build started\\n'\nwhile [[ ! -f release-build ]]; do :; done\nprintf 'build finished\\n'\n")
+    until(screen, lambda _: ready(screen, "gpt-6.2-sol"), "terminal fixture ready")
+    local(screen, "/agents")
+    screen.send("TEST_PROGRESS_BUILD\r")
+    until(screen, lambda frame: "Agents" in frame and re.search(r"CPU \+[1-9]\d* ticks", frame)
+          and "last output" in frame, "quiet build running with positive foreground CPU and last output", timeout=15)
+    question = "Что там, ещё долго?"
+    screen.send(question + "\r")
+    until(screen, lambda frame: "Выполняется" in frame and "прошло" in frame
+          and any(row["kind"] == "terminal_status" for row in records(root)), "answer before build is released")
+    rows = records(root)
+    reply, = [row for row in rows if row["kind"] == "terminal_status"]
+    op = reply["observation"]["operation"]
+    started, = [row for row in rows if row["kind"] == "intent"]
+    assert started["invocation"]["operation"] == op and reply["status_only"] is True
+    assert not any(row["kind"] in {"outcome", "steered", "done"} for row in rows)
+    (cwd / "release-build").touch()
+    until(screen, lambda _: completed(root, "TEST_PROGRESS_BUILD"), "original command completed")
+    outcomes = [row["result"] for row in records(root) if row["kind"] == "outcome"]
+    assert len(outcomes) == 1 and outcomes[0]["operation"] == op
+    assert json.loads(outcomes[0]["output"])["output"] == "build started\nbuild finished\n"
+    screen.send("TEST_EXEC_CANCEL\r")
+    until(screen, lambda frame: "no observed CPU/I/O change" in frame and (cwd / "cancel-prefix").is_file(),
+          "sleeping command with no observed changes", timeout=15)
+    screen.send(b"\x03")
+    until(screen, lambda frame: "Enter continue" in frame, "cancel saves outcome")
+    screen.send("TEST_EXEC_CANCEL_RESUME\r")
+    until(screen, lambda _: any(row["kind"] == "outcome"
+          and json.loads(row["result"]["output"]).get("output") == "inspection continued\n"
+          for row in records(root)), "a different command runs after cancellation", timeout=15)
+    assert any(row["kind"] == "outcome" and row["result"]["effects"].lexeme == "2" for row in records(root))
+    assert (cwd / "cancel-prefix").read_text() == "once\n" and not (cwd / "cancel-late").exists()
+    local(screen, "/exit")
+    return "normal"
+
+
 def siwc_terminal_exec(screen, root, cwd):
     (cwd / "kept").mkdir()
     (cwd / "kept/check-fixture.sh").write_text(
@@ -2777,6 +3055,8 @@ def main():
              ("plan-agent-inherits", plan_agent_inherits),
              ("session-agent-titles-restart", session_agent_titles_restart),
              ("orchestration-direct", orchestration_direct),
+             ("async-agent-steering", async_agent_steering),
+             *((f"async-agent-{scenario}", lambda *args, scenario=scenario: async_agent_lifecycle(*args, scenario)) for scenario in ("early-final", "pause", "cancel", "exit")),
              ("orchestration-candidate", orchestration_candidate),
              ("orchestration-review-resume", orchestration_review_resume),
              ("orchestration-review-resume-multiple", lambda *a: orchestration_review_resume(*a, True)),
@@ -2794,6 +3074,10 @@ def main():
              ("siwc-orchestration-direct", siwc_orchestration_direct),
              ("siwc-direct-edit-check", siwc_direct_edit_check),
              ("siwc-terminal-exec", siwc_terminal_exec),
+             ("siwc-terminal-progress", siwc_terminal_progress),
+             ("siwc-public-summary", lambda *args: siwc_public_progress(*args, build=False)),
+             ("siwc-public-progress", siwc_public_progress),
+             ("siwc-shell-colors", siwc_shell_colors),
              ("siwc-orchestrate-plus", siwc_orchestrate_plus),
              ("siwc-orchestrate-plus-budget", siwc_orchestrate_plus_budget),
              ("siwc-orchestrate-plus-budget-configured", lambda screen, root, cwd: siwc_orchestrate_plus_budget(screen, root, cwd, capped=True)),
@@ -2801,7 +3085,7 @@ def main():
              ("siwc-orchestrate-plus-plan-only", siwc_orchestrate_plus_plan_only),
              ("siwc-orchestrate-plus-blocked", siwc_orchestrate_plus_blocked),
              ("siwc-orchestrate-plus-blocked-rejected", lambda *args: siwc_orchestrate_plus_blocked(*args, reject=True))]
-    transport_cases = {"openrouter-orchestration", "siwc-orchestration", "siwc-orchestration-direct", "siwc-direct-edit-check", "siwc-terminal-exec",
+    transport_cases = {"openrouter-orchestration", "siwc-orchestration", "siwc-orchestration-direct", "siwc-direct-edit-check", "siwc-terminal-exec", "siwc-terminal-progress", "siwc-public-progress", "siwc-public-summary", "siwc-shell-colors",
                        *(name for name, _ in cases if name.startswith("siwc-orchestrate-plus"))}
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -2812,7 +3096,7 @@ def main():
     if args.selected_cases:
         cases = [(name, case) for name, case in cases if name in args.selected_cases]
     else:
-        cases = [(name, case) for name, case in cases if name not in transport_cases]
+        cases = [(name, case) for name, case in cases if name not in transport_cases and not name.startswith("async-agent-")]
     results = []
     for name, case in cases:
         started = time.monotonic()
@@ -2835,7 +3119,7 @@ def main():
                     seed_siwc(home)
                 if name == "siwc-direct-edit-check":
                     (root / "direct-edit-check").touch()
-                if name == "siwc-terminal-exec":
+                if name in ("siwc-terminal-exec", "siwc-shell-colors", "siwc-terminal-progress"):
                     (root / "terminal-exec").touch()
                 if name == "siwc-orchestration":
                     nested = home / "Workspace/pet/ansa"
@@ -2851,7 +3135,7 @@ def main():
                     config.chmod(0o600)
                 adapter = "openrouter-carbon" if name.startswith("openrouter-") else "siwc-carbon"
                 size = (110, 44) if name.startswith("siwc-orchestrate-plus") else (100, 32)
-                screen = Pty(str(args.binary.resolve()), root, home, cwd, "", True, size=size,
+                screen = Pty(str(args.binary.resolve()), root, home, cwd, "", name != "siwc-shell-colors", size=size,
                              argv=["--frontend-fixture", str(root), adapter])
                 screen.vt = Terminal(*size)
             else:
