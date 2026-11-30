@@ -4171,6 +4171,9 @@ impl Workbench {
                     notice.stage = match result {
                         Ok(()) if queued => "Sent to".into(),
                         Ok(()) => "Delivered to".into(),
+                        Err(code) if !queued && code != "agent_message_undelivered" => {
+                            format!("Delivery unconfirmed ({code}) to")
+                        }
                         Err(code) => format!("Undelivered ({code}) to"),
                     };
                 }

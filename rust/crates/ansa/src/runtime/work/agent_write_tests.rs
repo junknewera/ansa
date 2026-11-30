@@ -189,7 +189,7 @@ async fn early_parent_final_waits_for_late_unknown_child_write_and_manual_resume
     use std::sync::atomic::{AtomicBool, Ordering};
     let directory = std::env::temp_dir().join(format!(
         "ansa-late-child-{}",
-        crate::auth::pkce::random_token(15).unwrap()
+        crate::auth::pkce::random_token(16).unwrap()
     ));
     ansa_linux::fs::create_private_leaf(&directory).unwrap();
     let fixture = crate::frontend::app::pure_tools().unwrap();

@@ -305,16 +305,15 @@ impl PtySession {
             if number(3)? != u64::from(self.id()) {
                 continue;
             }
-            if pid == self.id() || number(2)? == u64::from(group) {
-                if let Ok(bytes) = read_small(&format!("/proc/{pid}/task/{pid}/children"), 8192)
-                    && let Ok(children) = std::str::from_utf8(&bytes)
-                {
-                    pending.extend(
-                        children
-                            .split_ascii_whitespace()
-                            .filter_map(|v| v.parse::<u32>().ok()),
-                    );
-                }
+            if (pid == self.id() || number(2)? == u64::from(group))
+                && let Ok(bytes) = read_small(&format!("/proc/{pid}/task/{pid}/children"), 8192)
+                && let Ok(children) = std::str::from_utf8(&bytes)
+            {
+                pending.extend(
+                    children
+                        .split_ascii_whitespace()
+                        .filter_map(|v| v.parse::<u32>().ok()),
+                );
             }
             if number(2)? != u64::from(group) {
                 continue;

@@ -91,9 +91,9 @@ async fn direct_plus_resumes_with_the_roles_accepted_before_restart() {
             assert_eq!(saved, Some(&expected));
             assert_eq!(
                 source.tools.descriptors.last().unwrap().revision,
-                "ansa_delegate_v2"
+                "ansa_delegate_v3"
             );
-            assert_eq!(invocation.revision, "ansa_delegate_v2");
+            assert_eq!(invocation.revision, "ansa_delegate_v3");
             assert_eq!(
                 invocation.arguments.field("read_paths").unwrap().dump(),
                 r#"["tests/report.txt"]"#
