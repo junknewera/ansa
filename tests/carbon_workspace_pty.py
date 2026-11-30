@@ -2682,14 +2682,14 @@ def siwc_public_progress(screen, root, cwd, build=True):
     screen.send(prompt + "\r")
 
     def chat():
-        return "\n".join(line.partition("│")[0] for line in body(screen).splitlines())
+        return " ".join(word for line in body(screen).splitlines() for word in line.partition("│")[0].split())
 
     until(screen, lambda _: re.search(r"waiting for model · [1-9]\d* s", chat()), "silent provider with elapsed time")
     assert "summary" not in chat().lower() and agents_open(screen)
-    until(screen, lambda _: re.search(r"last event [1-9]\d* s", " ".join(chat().split())),
+    until(screen, lambda _: re.search(r"last event [1-9]\d* s", chat()),
           "event clock advances while the response is silent")
     (first / "hold-start").unlink()
-    until(screen, lambda _: "public summary" in chat() and "last event 0 s" in " ".join(chat().split()),
+    until(screen, lambda _: "public summary" in chat() and "last event 0 s" in chat(),
           "public delta resets the event clock before item completion")
     assert not (cwd / "started").exists() and not any(row["kind"] == "response" for row in records(root))
     (first / "hold-summary").unlink()
