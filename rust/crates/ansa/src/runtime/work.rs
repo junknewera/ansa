@@ -728,7 +728,22 @@ impl Workers {
                                     let blocked = check_writers(&writers, inspect_writer.as_ref(), &stop);
                                     let reports = if blocked.is_none() {
                                         unread_helpers.iter().map(|id| {
-                                            report.as_ref().ok_or("delegate_inspection_unavailable")?(id, &stop)
+                                            stop.check()?;
+                                            let observation = report.as_ref()
+                                                .ok_or("delegate_inspection_unavailable")
+                                                .and_then(|read| read(id, &stop));
+                                            stop.check()?;
+                                            match observation {
+                                                Ok(value) => Ok(value),
+                                                Err("agent_still_running") => Err("agent_still_running"),
+                                                Err(diagnostic) => Json::parse(&serde_json::json!({
+                                                    "agent_id": id,
+                                                    "state": "unavailable",
+                                                    "active": false,
+                                                    "report": null,
+                                                    "diagnostic": diagnostic,
+                                                }).to_string()),
+                                            }
                                         }).collect::<Result<Vec<_>>>()?
                                     } else { Vec::new() };
                                     Ok(ToolValue::FinalChecked(blocked, reports))
