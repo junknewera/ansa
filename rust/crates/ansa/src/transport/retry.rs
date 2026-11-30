@@ -1,4 +1,4 @@
-//! A POST may be repeated only after a complete, typed provider rejection.
+//! Repeat a POST only after a complete rejection and a positive overload signal.
 //! Broken connections and SSE streams never enter this policy.
 use hyper::HeaderMap;
 use std::time::{Duration, SystemTime};
@@ -25,11 +25,11 @@ pub(super) fn delay(
     .ok()?;
     // OpenRouter also embeds errors in partially produced completions. A
     // response/generation ID or output is not a pre-generation rejection.
-    if [
-        "id", "object", "choices", "output", "usage", "response", "type",
-    ]
-    .iter()
-    .any(|field| body.has(field))
+    if body
+        .keys()
+        .ok()?
+        .iter()
+        .any(|key| !matches!(*key, "error" | "user_id" | "request_id"))
     {
         return None;
     }
@@ -68,9 +68,55 @@ pub(super) fn delay(
             _ => return None,
         }
     }
-    if !transient {
+    let hint = retry_after(headers)?;
+    // OpenRouter and other gateways may only report the numeric HTTP code.
+    // The explicit positive cooldown is the retry signal in that case.
+    let generic = status == 429
+        && !hint.is_zero()
+        && error
+            .text_field("message")
+            .is_ok_and(|message| !message.trim().is_empty())
+        && error
+            .keys()
+            .ok()?
+            .iter()
+            .all(|key| matches!(*key, "code" | "message" | "type" | "metadata"));
+    if !(transient || generic) {
         return None;
     }
+    // Some gateways wrap billing, policy or already-started failures in a 429.
+    // A Retry-After cannot override those signals.
+    let diagnostic = error.dump().to_ascii_lowercase();
+    if [
+        "quota",
+        "billing",
+        "credit",
+        "payment",
+        "usage_limit",
+        "usage limit",
+        "unauth",
+        "authentication",
+        "authorization",
+        "forbidden",
+        "api key",
+        "api_key",
+        "effect_unknown",
+        "unknown effect",
+        "generation_id",
+        "already processed",
+        "already started",
+        "insufficient funds",
+        "spending limit",
+    ]
+    .iter()
+    .any(|marker| diagnostic.contains(marker))
+    {
+        return None;
+    }
+    Some(hint.max(backoff))
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let mut hints = headers.get_all("retry-after").iter();
     let hint = match hints.next() {
         None => Duration::ZERO,
@@ -88,7 +134,7 @@ pub(super) fn delay(
     };
     // Do not shorten a provider's requested wait. Longer cooldowns remain
     // visible as the original provider error for an explicit later retry.
-    (hints.next().is_none() && hint <= Duration::from_secs(60)).then_some(hint.max(backoff))
+    (hints.next().is_none() && hint <= Duration::from_secs(60)).then_some(hint)
 }
 #[cfg(test)]
 mod tests {
@@ -139,6 +185,22 @@ mod tests {
             assert_eq!(delay(429, &headers, limited, 0), want, "{hint}");
         }
         headers.insert("retry-after", HeaderValue::from_static("3"));
+        let generic = br#"{"error":{"code":429,"message":"Too many requests"}}"#;
+        assert_eq!(
+            delay(429, &headers, generic, 0),
+            Some(Duration::from_secs(3))
+        );
+        for denied in [
+            br#"{"error":{"code":429,"message":"Insufficient credits"}}"#.as_slice(),
+            br#"{"error":{"code":429,"message":"Your usage limit was reached"}}"#,
+            br#"{"error":{"code":429,"message":"Quota exceeded"}}"#,
+            br#"{"error":{"code":429,"message":"Unauthorized"}}"#,
+            br#"{"error":{"code":429,"message":"busy","metadata":{"effect_unknown":true}}}"#,
+            br#"{"error":{"code":429,"message":"busy"},"generation_id":"g"}"#,
+            br#"{"error":{"code":"unknown","message":"busy"}}"#,
+        ] {
+            assert_eq!(delay(429, &headers, denied, 0), None);
+        }
         headers.append("retry-after", HeaderValue::from_static("5"));
         assert_eq!(delay(429, &headers, limited, 0), None);
     }

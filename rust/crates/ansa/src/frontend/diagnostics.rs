@@ -186,6 +186,10 @@ fn explanation(code: &str) -> &'static str {
         "terminal_read_lease" => "The previous shell is unavailable. The command did not run",
         "task_path_scope" => "Path outside the assignment",
         "terminal_worker_lost" => "Lost connection to the terminal",
+        "instructions_changed" => {
+            "AGENTS.md changed · Open history and use /fork to continue with current instructions"
+        }
+        "archive_unsettled" => "The archive contains an unresolved operation or undelivered input",
         "cli_output_stalled" => "Output stalled before the message was delivered",
         "cli_output_interrupted" => "Output interrupted",
         "cli_output" => "Could not finish writing output",

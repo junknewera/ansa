@@ -68,6 +68,7 @@ impl Cancel {
         }
     }
     pub fn request_retry(&self, attempt: u32, delay_ms: u64) {
+        crate::benchmark_trace::provider_retry(attempt, delay_ms);
         if let Some(request) = &self.0.request {
             let now = Instant::now();
             request.send_modify(|state| {

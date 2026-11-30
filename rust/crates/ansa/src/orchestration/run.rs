@@ -130,6 +130,7 @@ enum Outcome {
 #[derive(Clone)]
 struct Child {
     binding: Binding,
+    seeded_decisions: usize,
     posts: u8,
     request: Option<String>,
     outcome: Option<Outcome>,
@@ -216,6 +217,7 @@ struct State {
     children: BTreeMap<String, Child>,
     plus: bool,
     plus_active: Option<String>,
+    plus_decision_start: usize,
     plus_stop: Option<(String, ChildResult)>,
     plus_results: BTreeMap<String, (String, ChildResult, Option<ChildToolEvidence>)>,
     plus_replan: Option<ChildResult>,
@@ -263,6 +265,7 @@ impl State {
             children: BTreeMap::new(),
             plus: profile.is_some(),
             plus_active: None,
+            plus_decision_start: 0,
             plus_stop: None,
             plus_results: BTreeMap::new(),
             plus_replan: None,
@@ -349,6 +352,7 @@ impl State {
                     step.clone(),
                     Child {
                         binding: binding.clone(),
+                        seeded_decisions: self.decisions.len(),
                         posts: 0,
                         request: None,
                         outcome: None,
@@ -445,10 +449,7 @@ impl State {
             }
             Event::CoordinatorDecision { through, result } => {
                 self.can_dispatch()?;
-                if self.plus_active.is_some()
-                    || *through <= self.clarified
-                    || *through > self.clarifications.len()
-                {
+                if *through <= self.clarified || *through > self.clarifications.len() {
                     return Err("run_clarification");
                 }
                 result.validate()?;
@@ -468,6 +469,7 @@ impl State {
                 {
                     return Err("run_plus_step");
                 }
+                self.plus_decision_start = self.decisions.len();
                 self.plus_active = Some(step.clone());
             }
             Event::PlusResult {
@@ -730,6 +732,14 @@ impl Run {
         &self.state.decisions
     }
 
+    pub(crate) fn seeded_decisions(&self, step: &str) -> Result<usize> {
+        self.state
+            .children
+            .get(step)
+            .map(|child| child.seeded_decisions)
+            .ok_or("run_child_missing")
+    }
+
     pub(crate) fn plus_results(&self) -> impl Iterator<Item = (&str, &str)> {
         self.state
             .plus_results
@@ -741,6 +751,10 @@ impl Run {
         self.state.plus_active.as_deref()
     }
 
+    /// Replaying PlusStarted recovers the immutable input to an already-started step.
+    pub(crate) fn plus_decision_start(&self) -> usize {
+        self.state.plus_decision_start
+    }
     pub(crate) fn plus_replan(&self) -> Option<&ChildResult> {
         self.state.plus_replan.as_ref()
     }
@@ -1251,7 +1265,8 @@ fn plus_reopen_preserves_completed_effects_active_task_and_saved_clarification()
     .unwrap();
     run.begin_plus_task("two".into()).unwrap();
     run.clarify("Also explain the output".into()).unwrap();
-    assert!(run.record_decision(completed.clone()).is_err());
+    run.record_decision(completed.clone()).unwrap();
+    run.clarify("Keep both examples".into()).unwrap();
     drop(run);
 
     let mut run = Run::open(&path, &identity).unwrap();
@@ -1276,7 +1291,9 @@ fn plus_reopen_preserves_completed_effects_active_task_and_saved_clarification()
     assert_eq!(run.result("one"), Some(&completed));
     assert_eq!(run.recorded_tool_evidence("one"), Some(&no_tools));
     assert_eq!(run.plus_replan(), Some(&replan));
-    assert_eq!(run.pending_clarifications(), &["Also explain the output"]);
+    assert_eq!(run.plus_decision_start(), 0);
+    assert_eq!(run.decisions(), std::slice::from_ref(&completed));
+    assert_eq!(run.pending_clarifications(), &["Keep both examples"]);
     assert!(
         run.record_plus_result(
             "one".into(),

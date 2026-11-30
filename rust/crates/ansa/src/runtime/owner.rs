@@ -284,7 +284,8 @@ impl Owner {
             || self.plan_admission_pending
     }
     fn can_cancel(&self) -> bool {
-        self.request().is_some()
+        !self.options.inspect_only
+            && self.request().is_some()
             && (!matches!(self.phase.as_str(), "completed" | "cancelled" | "finishing")
                 || self.resuming.is_some())
     }
@@ -383,7 +384,11 @@ impl Owner {
             worker_busy: self.busy(),
             completed_tools: self.completed_tools,
             text,
-            diagnostic: self.diagnostic.clone(),
+            diagnostic: if self.options.instructions_archive && !self.storage_failed {
+                "instructions_changed".into()
+            } else {
+                self.diagnostic.clone()
+            },
             recovery_operation: self.recovery.clone(),
             submit: current.map(|r| r.command.clone()),
             command,
@@ -1101,7 +1106,10 @@ impl Owner {
         if self.closing.mode.load(Ordering::Acquire) != 0 {
             return Ok(PostStatus::Closed);
         }
+        let archive_fork = self.options.instructions_archive
+            && matches!(command.payload, CommandPayload::GetContext);
         if self.options.inspect_only
+            && !archive_fork
             && !matches!(
                 command.payload,
                 CommandPayload::GetSnapshot(_)
@@ -1111,7 +1119,11 @@ impl Owner {
                     | CommandPayload::GetMessageReceipt(_)
             )
         {
-            return Err("archive_only");
+            return Err(if self.options.instructions_archive {
+                "instructions_changed"
+            } else {
+                "archive_only"
+            });
         }
         if let Some(pending) = self.control_commands.get(&command.command.0) {
             return Ok(
@@ -1318,9 +1330,18 @@ impl Owner {
                 self.autocompact_selections.push_back(command.clone());
             }
             CommandPayload::GetContext => {
+                if archive_fork
+                    && (self.state.unknown_operation().is_some()
+                        || self.storage_failed
+                        || self.state.pending_followups().next().is_some())
+                {
+                    return Err("archive_unsettled");
+                }
+                let mut seed = self.state.fork_seed()?;
+                seed.refresh_instructions = archive_fork;
                 self.emit(EventPayload::ContextSnapshot {
                     command: command.command.clone(),
-                    seed: self.state.fork_seed()?,
+                    seed,
                 });
             }
             CommandPayload::GetTimeline(query) | CommandPayload::GetConversation(query) => {

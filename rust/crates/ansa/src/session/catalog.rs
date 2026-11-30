@@ -148,7 +148,12 @@ impl Catalog {
     }
     pub fn latest(&self) -> Result<Selected> {
         let mut latest = None;
-        for id in self.files.entries().map_err(|_| "session_catalog_limit")? {
+        for id in self
+            .files
+            .session_ids()
+            .map_err(|_| "session_catalog_read")?
+        {
+            let id = id.map_err(|_| "session_catalog_read")?;
             let Some(info) = self.metadata(&id)? else {
                 continue;
             };
@@ -174,35 +179,104 @@ impl Catalog {
     pub fn create(&self) -> Result<Selected> {
         self.create_kind("main", None)
     }
+    pub(crate) fn entry(&self, id: &str) -> Result<Option<CatalogEntry>> {
+        let Some(info) = self.metadata(id)? else {
+            return Ok(None);
+        };
+        if info.text_field("cwd")? != self.cwd || info.text_field("profile")? != self.profile {
+            return Ok(None);
+        }
+        Ok(Some(CatalogEntry {
+            id: id.into(),
+            kind: if info.has("kind") {
+                info.text_field("kind")?.into()
+            } else {
+                "main".into()
+            },
+            parent: if info.has("parent") {
+                Some(info.text_field("parent")?.into())
+            } else {
+                None
+            },
+        }))
+    }
     pub fn entries(&self) -> Result<Vec<CatalogEntry>> {
         self.entries_checked(|| Ok(()))
     }
     fn entries_checked(&self, check: impl Fn() -> Result<()>) -> Result<Vec<CatalogEntry>> {
         let mut entries = Vec::new();
-        for id in self.files.entries().map_err(|_| "session_catalog_limit")? {
+        for id in self
+            .files
+            .session_ids()
+            .map_err(|_| "session_catalog_read")?
+        {
             check()?;
-            let Some(info) = self.metadata(&id)? else {
-                continue;
-            };
-            if info.text_field("cwd")? != self.cwd || info.text_field("profile")? != self.profile {
-                continue;
+            if let Some(entry) = self.entry(&id.map_err(|_| "session_catalog_read")?)? {
+                entries.push(entry);
             }
-            entries.push(CatalogEntry {
-                id,
-                kind: if info.has("kind") {
-                    info.text_field("kind")?.into()
-                } else {
-                    "main".into()
-                },
-                parent: if info.has("parent") {
-                    Some(info.text_field("parent")?.into())
-                } else {
-                    None
-                },
-            });
         }
         entries.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(entries)
+    }
+    /// Pick one descending page before opening journals. The directory stream may
+    /// span many workspaces; retain only the candidates for the requested page.
+    pub(crate) fn conversation_page(
+        &self,
+        before: Option<&str>,
+        limit: usize,
+        stop: &crate::auth::Cancel,
+        compiled: &crate::tools::registry::Snapshot,
+    ) -> Result<(Vec<SessionSummary>, Option<String>)> {
+        let mut entries = std::collections::BTreeMap::<String, CatalogEntry>::new();
+        for id in self
+            .files
+            .session_ids()
+            .map_err(|_| "session_catalog_read")?
+        {
+            stop.check()?;
+            let id = id.map_err(|_| "session_catalog_read")?;
+            if before.is_some_and(|cursor| id.as_str() >= cursor)
+                || entries.len() > limit
+                    && entries
+                        .first_key_value()
+                        .is_some_and(|(oldest, _)| &id <= oldest)
+            {
+                continue;
+            }
+            let Some(entry) = self.entry(&id)? else {
+                continue;
+            };
+            if !matches!(entry.kind.as_str(), "main" | "fork") {
+                continue;
+            }
+            entries.insert(id, entry);
+            if entries.len() > limit + 1 {
+                entries.pop_first();
+            }
+        }
+        let more = entries.len() > limit;
+        if more {
+            entries.pop_first();
+        }
+        let next = more
+            .then(|| entries.first_key_value().map(|(id, _)| id.clone()))
+            .flatten();
+        let mut budget = 64 * 1024 * 1024;
+        let mut page = Vec::new();
+        for entry in entries.into_values().rev() {
+            stop.check()?;
+            let summary = super::summary::read(
+                &self.root.join(&entry.id),
+                entry,
+                &mut budget,
+                stop,
+                Some(compiled),
+            )?;
+            if summary.status != SummaryStatus::Empty {
+                page.push(summary);
+            }
+        }
+        Ok((page, next))
     }
     pub fn create_kind(&self, kind: &str, parent: Option<&str>) -> Result<Selected> {
         need(

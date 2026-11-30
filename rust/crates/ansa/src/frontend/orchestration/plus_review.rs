@@ -90,6 +90,7 @@ pub(super) async fn review_candidate_plus(
     fs::create_private(&views).map_err(|_| "orchestration_storage")?;
     review_input(&views, run, !ledgers.join(review_id(0)).exists())?;
     let reviewer = Phase {
+        guidance: None,
         factory,
         storage: &ledgers,
         parent: &run.identity().parent_session,

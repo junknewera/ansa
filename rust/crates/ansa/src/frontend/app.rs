@@ -842,6 +842,9 @@ pub fn siwc_carbon_fixture(root: &Path, session: Option<&str>) -> Result<i32> {
     if let Some(id) = session {
         args.extend(["--session".into(), id.into()]);
     }
+    if let Ok(prompt) = std::fs::read_to_string(root.join("one-shot-prompt")) {
+        args.push(prompt);
+    }
     text_with_providers(
         &args,
         |_| Err("fixture_provider"),
@@ -925,7 +928,17 @@ pub fn siwc_carbon_fixture(root: &Path, session: Option<&str>) -> Result<i32> {
                     if plus || direct_edit || terminal_exec || file_benchmark {
                         let index = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let items = if file_benchmark {
-                            file_benchmark_items(&benchmark_provider, index, &request, stop)?
+                            let Some(items) =
+                                file_benchmark_items(&benchmark_provider, index, &request, stop)?
+                            else {
+                                // The fixture peer closes the body before the terminal event.
+                                // Feed the real Responses reducer a valid partial stream.
+                                let created = json!({"type":"response.created","sequence_number":0,"response":{
+                                    "id":format!("interrupted-{index}"),"model":request["model"],"status":"in_progress","output":[]}});
+                                feed(format!("data: {created}\n\n").as_bytes())?;
+                                return Ok(());
+                            };
+                            items
                         } else if terminal_exec {
                             terminal_exec_fixture::items(input, index)?
                         } else if direct_edit {
@@ -1118,7 +1131,7 @@ fn file_benchmark_items(
     index: usize,
     request: &serde_json::Value,
     stop: &Cancel,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<Option<Vec<serde_json::Value>>> {
     // Publish a complete SIWC request to the scripted offline provider.
     let pending = directory.join(format!("request-{index}.tmp"));
     std::fs::write(&pending, request.to_string()).map_err(|_| "fixture_benchmark_request")?;
@@ -1251,6 +1264,12 @@ fn plus_fixture_response(
                 "command_checks":[{"argv":["./check.sh"]}],"read_folder":null
             }).to_string(),
         ),
+        Some("ansa_child_result_v1") if task.contains("Focus verification on staged files")
+            && request["instructions"].as_str().is_some_and(|text| text.contains("Interpret clarifications")) =>
+            ("clarify-step", strong, completed("EXAMINE_STAGED_FILES")),
+        Some("ansa_child_result_v1") if task.starts_with("Approved coordinator clarification for this assignment")
+            && task.contains("EXAMINE_STAGED_FILES") =>
+            ("worker-clarified", weak, desired("blocked", "Read-only Git status unavailable", &[])),
         Some("ansa_child_result_v1") if task.starts_with("You are the coordinator") =>
             ("coordinate", medium, completed("ORIGINAL_COORDINATOR")),
         Some("ansa_child_result_v1") if task.starts_with("You are a fresh coordinator") => {
@@ -1273,6 +1292,10 @@ fn plus_fixture_response(
         }
         Some("ansa_child_result_v1") if task.starts_with("Evaluate the worker") => {
             if blocked {
+                if std::fs::read_to_string(trace).is_ok_and(|log| log.contains("clarify-step"))
+                    && !task.contains("EXAMINE_STAGED_FILES") {
+                    return Err("fixture_missing_active_clarification");
+                }
                 ("verify-blocked", medium, desired("blocked", "Git state could not be independently verified", &[]))
             } else if task.contains("QUICK_FIX_APPLIED") && seen("Use another method") {
                 ("quick-verify", medium, completed("QUICK_VERIFIED"))
@@ -1326,7 +1349,7 @@ fn plus_fixture_response(
             }
             ("active-chat", strong, "PLUS_CHAT_ANSWER".into())
         }
-        None if task == "PLUS_CANCEL_CHAT" => return Err("fixture_cancelled_chat_dispatched"),
+        None if task == "PLUS_CANCEL_CHAT" => ("cancel-chat", strong, "CANCELLED_CHAT_RESPONSE".into()),
         None if task == "PLUS_WORK_FOLLOWUP" => {
             if !seen("PLUS_CARBON_PLAN") || !seen("PLUS_CHAT_ANSWER") || !seen("PLUS_CARBON_DONE") {
                 return Err("fixture_parent_context");

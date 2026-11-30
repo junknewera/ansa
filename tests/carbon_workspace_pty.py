@@ -234,6 +234,28 @@ def seed_history(binary, root, cwd, count=20):
     return session
 
 
+def archived_conversations(screen, root, cwd):
+    ids = []
+    for index in range(35):
+        result = subprocess.run([screen.child.args[0], "--offline", "--cwd", str(cwd),
+                                 f"ARCHIVE_CHAT_{index:02}"], env=environment(root / "home", root, True),
+                                check=True, capture_output=True, timeout=6)
+        ids.append(re.search(rb"ansa session ([a-zA-Z0-9_-]+) ", result.stderr)[1].decode())
+    local(screen, "/sessions")
+    until(screen, lambda _: "ARCHIVE_CHAT_34" in popup_text(screen), "most recent conversations")
+    screen.send(b"\x1b[B" * 40)
+    until(screen, lambda _: "Older conversations" in popup_text(screen), "older-page selection")
+    screen.send(b"\r")
+    until(screen, lambda _: "ARCHIVE_CHAT_01" in popup_text(screen), "older saved conversations")
+    escape(screen)
+    for index in [*range(18), 0]:
+        local(screen, f"/sessions {ids[index]}")
+        until(screen, lambda frame: f"> ARCHIVE_CHAT_{index:02}" in frame
+              and ready(screen), "reopen durable conversation after live slots filled")
+    local(screen, "/exit")
+    return "normal"
+
+
 def mouse_history_send_and_child_escape(screen, root, cwd):
     session = seed_history(screen.child.args[0], root, cwd)
     local(screen, f"/sessions {session}")
@@ -2048,7 +2070,7 @@ def siwc_orchestrate_plus(screen, root, cwd):
     before_approval = [json.loads(line)["stage"] for line in (root / "plus-requests.jsonl").read_text().splitlines()]
     assert before_approval == ["prior-work", "survey-for-implementation", "strong-plan"], before_approval
     holds = {stage: root / f"hold-plus-{stage}"
-             for stage in ("worker-rejected", "whole-review")}
+             for stage in ("worker-rejected", "cancel-chat", "whole-review")}
     for hold in holds.values():
         hold.touch()
 
@@ -2071,12 +2093,12 @@ def siwc_orchestrate_plus(screen, root, cwd):
 
     cancelled_chat = "PLUS_CANCEL_CHAT"
     screen.send(cancelled_chat + "\r")
-    until(screen, lambda frame: active_question(cancelled_chat) and cancelled_chat in frame,
-          "the main chat accepts a question while the worker owns the SIWC stream")
+    until(screen, lambda frame: active_question(cancelled_chat) and held("cancel-chat") and cancelled_chat in frame,
+          "the main chat starts its own stream while the worker is held")
     screen.send(b"\x03")
     until(screen, lambda _: any(row["kind"] == "cancel" and
           row["turn"] == active_question(cancelled_chat)["turn"] for row in records(root)),
-          "Ctrl+C cancels the waiting main turn without stopping the worker")
+          "Ctrl+C cancels the foreground stream without stopping the worker")
     assert all(label not in body(screen) for label in (
         "PLUS_CARBON_PLAN", implementation_label, "Conversation agents",
     ))
@@ -2119,7 +2141,7 @@ def siwc_orchestrate_plus(screen, root, cwd):
           and running_card(implementation_label, "Set report to after fixture"),
           "/agents shows running worker beside the main conversation")
     stages = [json.loads(line)["stage"] for line in (root / "plus-requests.jsonl").read_text().splitlines()]
-    assert stages == [*before_approval, "worker-rejected"], stages
+    assert stages == [*before_approval, "worker-rejected", "cancel-chat"], stages
     paint_quiet(screen)
     row = next(i for i in range(screen.vt.rows) if implementation_label in screen.vt.line(i))
     click(screen, screen.vt.line(row).index("Implementation"), row)
@@ -2130,12 +2152,12 @@ def siwc_orchestrate_plus(screen, root, cwd):
     screen.send(question + "\r")
     until(screen, lambda frame: active_question(question) and question in frame
           and "Agent transcript" in frame, "the left chat accepts a question with the transcript open")
-    assert not held("active-chat"), "main chat bypassed the SIWC lease"
+    until(screen, lambda frame: completed(root, question) and "PLUS_CHAT_ANSWER" in frame,
+          "the main agent answers while the worker stream is still held")
+    assert holds["worker-rejected"].exists() and not held("reject")
     holds["worker-rejected"].unlink()
     until(screen, lambda frame: "WORKER_WITHOUT_EVIDENCE" in frame,
           "open transcript receives the completed report without refresh", timeout=15)
-    until(screen, lambda frame: completed(root, question) and "PLUS_CHAT_ANSWER" in frame,
-          "the main agent replies in the same chat after the worker's response boundary")
     assert '"findings":' not in visible(screen)
     escape(screen)
     until(screen, lambda _: held("whole-review") and agents_open(screen)
@@ -2215,7 +2237,7 @@ def siwc_orchestrate_plus(screen, root, cwd):
                if item.get("role") == "assistant")
     trace = [json.loads(line)["stage"] for line in (root / "plus-requests.jsonl").read_text().splitlines()]
     assert trace == [
-        "prior-work", "survey-for-implementation", "strong-plan", "worker-rejected", "active-chat",
+        "prior-work", "survey-for-implementation", "strong-plan", "worker-rejected", "cancel-chat", "active-chat",
         "reject", *["worker-rejected", "reject"] * 2,
         "escalate-quick", "quick-fix", "quick-verify",
         *["worker-rejected", "reject"] * 3, "escalate-fresh", "fresh-coordinate",
@@ -2324,7 +2346,10 @@ def siwc_orchestrate_plus_plan_only(screen, root, cwd):
     return "normal"
 
 
-def siwc_orchestrate_plus_blocked(screen, root, cwd, reject=False):
+def siwc_orchestrate_plus_blocked(screen, root, cwd, reject=False, clarify=False):
+    hold = root / "hold-plus-worker-blocked"
+    if clarify:
+        hold.touch()
     (root / "orchestration-plus-blocked").touch()
     if reject:
         (root / "orchestration-plus-reject-summary").touch()
@@ -2335,6 +2360,18 @@ def siwc_orchestrate_plus_blocked(screen, root, cwd, reject=False):
     until(screen, lambda frame: "PLUS_BLOCKED_PLAN" in frame and "Start" in frame,
           "read-only plan approval")
     screen.send(b"\r")
+    if clarify:
+        trace = root / "plus-requests.jsonl"
+        until(screen, lambda _: trace.is_file() and '"stage":"worker-blocked"' in trace.read_text(),
+              "Plus worker holds the first response")
+        local(screen, "/clarify Focus verification on staged files")
+        ledgers = root / "home/.ansa/orchestration"
+        def events():
+            return [json.loads(path.read_text())["body"]["event"]
+                    for path in sorted(ledgers.glob("*/*/ledger/event-*.json"))]
+        until(screen, lambda _: any(event.get("event") == "clarification" for event in events()),
+              "active Plus step persists its incoming clarification")
+        hold.unlink()
 
     def handoff_event(kind):
         rows = records(root)
@@ -2348,6 +2385,13 @@ def siwc_orchestrate_plus_blocked(screen, root, cwd, reject=False):
     else:
         until(screen, lambda frame: handoff_event("done") and "PLUS_STOPPED" in frame,
               "parent answers why the approved run stopped")
+    if clarify:
+        stages = [json.loads(line)["stage"] for line in trace.read_text().splitlines()]
+        assert stages.index("clarify-step") < stages.index("verify-blocked"), stages
+        ledger = events()
+        decided, = [i for i, row in enumerate(ledger) if row.get("event") == "coordinator_decision"]
+        stopped, = [i for i, row in enumerate(ledger) if row.get("event") == "plus_stopped"]
+        assert decided < stopped
     until(screen, lambda _: "Tab mode" in screen.vt.line(-2), "parent idle after stopped handoff")
     local(screen, "/basic")
     until(screen, lambda _: ready(screen, "gpt-6.2-sol")
@@ -2388,9 +2432,12 @@ def siwc_orchestrate_plus_blocked(screen, root, cwd, reject=False):
         until(screen, lambda _: receipt.exists(), "recover stopped handoff without restarting workers")
         assert receipt.read_text() == run.name and journals(root) == before_journals
     stages = [json.loads(line)["stage"] for line in (root / "plus-requests.jsonl").read_text().splitlines()]
-    assert stages == [
-        "strong-plan", "worker-blocked", "verify-blocked", "stopped-summary", "later-work",
-    ], stages
+    expected = ["strong-plan", "worker-blocked"]
+    if clarify:
+        expected.append("clarify-step")
+        if "worker-clarified" in stages:
+            expected.append("worker-clarified")
+    assert stages == expected + ["verify-blocked", "stopped-summary", "later-work"], stages
     if reject:
         local(screen, "/exit")
     else:
@@ -2639,8 +2686,11 @@ def siwc_public_progress(screen, root, cwd, build=True):
 
     until(screen, lambda _: re.search(r"waiting for model · [1-9]\d* s", chat()), "silent provider with elapsed time")
     assert "summary" not in chat().lower() and agents_open(screen)
+    until(screen, lambda _: re.search(r"last event [1-9]\d* s", " ".join(chat().split())),
+          "event clock advances while the response is silent")
     (first / "hold-start").unlink()
-    until(screen, lambda _: "public summary" in chat(), "public delta appears before item completion")
+    until(screen, lambda _: "public summary" in chat() and "last event 0 s" in " ".join(chat().split()),
+          "public delta resets the event clock before item completion")
     assert not (cwd / "started").exists() and not any(row["kind"] == "response" for row in records(root))
     (first / "hold-summary").unlink()
     if build:
@@ -3049,6 +3099,52 @@ def matugen_palette(screen, root, cwd):
     return "normal"
 
 
+def pending_plan_clarification_restart(screen, root, cwd):
+    # Use a second PTY for the deliberately killed process. Its terminal cannot
+    # restore itself after SIGKILL, while both normal sessions still must.
+    local(screen, "/exit")
+    assert screen.finish()["exit"] == 0
+    home = root / "home"
+    binary = screen.child.args[0]
+    running = start(binary, root, home, cwd)
+    screen.additional_screens = [("interrupted", running)]
+    (cwd / "first.txt").write_text("first\n")
+    (cwd / "second.txt").write_text("second\n")
+    hold = cwd / "hold-clarification-decision"
+    hold.touch()
+    local(running, "/propose ORCHESTRATION_CLARIFICATION_FIXTURE")
+    until(running, lambda frame: "[Start]" in frame, "restart fixture plan")
+    running.send(b"\r")
+    ledgers = home / ".ansa/orchestration"
+    def events():
+        return [json.loads(path.read_text())["body"]["event"]
+                for path in sorted(ledgers.glob("*/*/ledger/event-*.json"))]
+    until(running, lambda _: any(e.get("event") == "post" and e["step"] == "first" for e in events()),
+          "first approved assignment posted")
+    note = "Clarify the first line after restart"
+    local(running, "/clarify " + note)
+    until(running, lambda _: any(e.get("event") == "clarification" for e in events()),
+          "clarification durable before the coordinator responds")
+    parent, = [path.name for path in ledgers.iterdir()]
+    assert not any(e.get("event") == "coordinator_decision" for e in events())
+    assert running.finish(signal.SIGKILL)["exit"] == -signal.SIGKILL
+    hold.unlink()
+    restored = start(binary, root, home, cwd, argv_extra=["--session", parent])
+    screen.additional_screens.append(("resumed", restored))
+    local(restored, "/sessions")
+    until(restored, lambda frame: "Resume orchestration" in frame, "pending clarification remains resumable")
+    restored.send(b"\r")
+    until(restored, lambda frame: "Оба помощника завершили проверку" in frame, "resumed plan completes", timeout=12)
+    ledger = events()
+    assert sum(e.get("event") == "clarification" and e["text"] == note for e in ledger) == 1
+    assert sum(e.get("event") == "coordinator_decision" for e in ledger) == 1
+    assert [e["step"] for e in ledger if e.get("event") == "bound"] == ["first", "second"]
+    assert sum(e["kind"] == "accepted" and e["text"].startswith("Review first fixture file") for e in records(root)) == 1
+    local(restored, "/exit")
+    assert restored.finish()["exit"] == 0
+    return "normal"
+
+
 def active_plan_clarification(screen, root, cwd):
     (cwd / "first.txt").write_text("first\n")
     (cwd / "second.txt").write_text("second\n")
@@ -3089,7 +3185,7 @@ def active_plan_clarification(screen, root, cwd):
     finished, = [i for i, event in enumerate(ledger) if event.get("event") == "finished" and event["step"] == "first"]
     decided, = [i for i, event in enumerate(ledger) if event.get("event") == "coordinator_decision"]
     second, = [i for i, event in enumerate(ledger) if event.get("event") == "bound" and event["step"] == "second"]
-    assert accepted < finished < decided < second
+    assert accepted < decided < finished < second
     local(screen, "/exit")
     return "normal"
 
@@ -3154,7 +3250,7 @@ def main():
              ("markdown-source-preview", markdown_source_preview),
              ("inline-tool-details", inline_tool_details),
              ("slash-completion-help", completion_and_help), ("file-mentions", file_mentions),
-             ("new-resume-interrupt", new_resume_and_exit),
+             ("new-resume-interrupt", new_resume_and_exit), ("archive-paging-and-slots", archived_conversations),
              ("native-terminal-panel", native_terminal_panel),
              ("model-effort-pair", model_effort_pair),
              ("matugen-palette", matugen_palette),
@@ -3168,6 +3264,7 @@ def main():
              ("orchestration-review-resume", orchestration_review_resume),
              ("orchestration-review-resume-multiple", lambda *a: orchestration_review_resume(*a, True)),
              ("active-plan-clarification", active_plan_clarification),
+             ("pending-plan-clarification-restart", pending_plan_clarification_restart),
              ("terminal-interrupt-app-escape", terminal_interrupt_and_app_escape),
              ("terminal-eof-exit", terminal_eof_and_exit),
              ("outer-eof-cleans-terminal", outer_eof_cleans_terminal),
@@ -3192,6 +3289,7 @@ def main():
              ("siwc-orchestrate-plus-implement", siwc_orchestrate_plus_implement),
              ("siwc-orchestrate-plus-plan-only", siwc_orchestrate_plus_plan_only),
              ("siwc-orchestrate-plus-blocked", siwc_orchestrate_plus_blocked),
+             ("siwc-orchestrate-plus-clarification", lambda *args: siwc_orchestrate_plus_blocked(*args, clarify=True)),
              ("siwc-orchestrate-plus-blocked-rejected", lambda *args: siwc_orchestrate_plus_blocked(*args, reject=True))]
     transport_cases = {"siwc-stale-capture-batch", "openrouter-orchestration", "siwc-orchestration", "siwc-orchestration-direct", "siwc-direct-edit-check", "siwc-terminal-exec", "siwc-terminal-progress", "siwc-public-progress", "siwc-public-summary", "siwc-shell-colors",
                        *(name for name, _ in cases if name.startswith("siwc-orchestrate-plus"))}

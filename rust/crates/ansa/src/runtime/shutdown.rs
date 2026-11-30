@@ -284,11 +284,14 @@ impl Runtime {
                         let (preview_sender, previews) = watch::channel(None);
                         let (boot, ready) = oneshot::channel();
                         let plan_tools = tools.read_only();
-                        let state = crate::session::state::State::new(
-                            session,
-                            configuration,
-                            plan_tools.advertisement().clone(),
-                        );
+                        let plan = if options.instructions_archive {
+                            tools
+                                .verified_plan_tools(&configuration.tools)
+                                .ok_or("session_fork_tools")?
+                        } else {
+                            plan_tools.advertisement().clone()
+                        };
+                        let state = crate::session::state::State::new(session, configuration, plan);
                         let workers = super::work::Workers::start(
                             state.clone(),
                             options.clone(),

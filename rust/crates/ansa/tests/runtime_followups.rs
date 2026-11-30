@@ -2121,3 +2121,96 @@ async fn closing_a_paused_session_preserves_the_same_request_for_resume() {
     assert_eq!(executed.load(Ordering::SeqCst), 1);
     fixture::finish(&mut reopened).await;
 }
+
+#[tokio::test]
+async fn active_compaction_keeps_an_acknowledged_unknown_write_fenced() {
+    use ansa::context::legacy_compact::{CompactedContext, summary_request_at};
+    let root = fixture::Root::new();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let template = fixture::tools(writes.clone(), None, true);
+    let mut registry = Registry::new();
+    for (name, count) in [
+        ("uncertain_write", writes.clone()),
+        ("inspect", reads.clone()),
+    ] {
+        let mut definition = template.definition("get_test_value").unwrap().clone();
+        definition.descriptor.name = name.into();
+        definition.executor = Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if name == "uncertain_write" {
+                Outcome::failed_unknown()
+            } else {
+                Outcome::succeeded("inspection result ".repeat(1250))
+            }
+        });
+        registry.register(definition).unwrap();
+    }
+    let tools = registry.snapshot();
+    let generated = AtomicUsize::new(0);
+    let provider: Generate = Arc::new(move |request, _, _| {
+        let n = generated.fetch_add(1, Ordering::SeqCst);
+        if n == 3 {
+            assert!(
+                request
+                    .input
+                    .last()
+                    .unwrap()
+                    .text_field("output")?
+                    .contains("unknown")
+            );
+            return native::load(&fixture::saved_response(request, Some("verified"), 0));
+        }
+        let name = if n == 1 { "inspect" } else { "uncertain_write" };
+        let saved = fixture::response_with_offset(request, None, 1, n);
+        let call = saved.field("items")?.elements()?[0].with("name", Json::string(name)?)?;
+        native::load(&saved.with("items", Json::array(vec![call])?)?)
+    });
+    let options = Options {
+        directory: Some(root.journal()),
+        model_window: Arc::new(|_| Some(4096)),
+        compact: Some(Arc::new(|request, prefix, _| {
+            let source = summary_request_at(request, prefix)?;
+            let response = native::load(&fixture::saved_response(
+                &source,
+                Some("Checked workspace."),
+                0,
+            ))?;
+            CompactedContext::from_summary_at(request.clone(), &response, prefix)
+        })),
+        ..Options::default()
+    };
+    let mut runtime = Runtime::new(
+        "unknown".into(),
+        fixture::configuration(&tools),
+        tools,
+        provider,
+        Limits::default(),
+        options,
+    )
+    .unwrap();
+    runtime.ready().await.unwrap();
+    let handle = runtime.handle();
+    let request = fixture::submit(&handle, "start", "inspect once", "turn").await;
+    fixture::until(&handle, |p| {
+        matches!(p, EventPayload::RecoveryRequired { .. })
+    })
+    .await;
+    let operation = fixture::snapshot(&handle, "unknown_op")
+        .await
+        .recovery_operation
+        .unwrap();
+    fixture::post(
+        &handle,
+        "acknowledge",
+        CommandPayload::ResumeUnknown(request, operation),
+        "turn",
+        PostStatus::Accepted,
+    )
+    .await;
+    fixture::until(&handle, |p| matches!(p, EventPayload::Done)).await;
+    assert_eq!(fixture::snapshot(&handle, "done").await.compactions, 1);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    fixture::finish(&mut runtime).await;
+}

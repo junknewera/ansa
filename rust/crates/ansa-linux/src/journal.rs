@@ -296,35 +296,30 @@ impl Catalog {
         }
         Ok(file)
     }
-    pub fn entries(&self) -> io::Result<Vec<String>> {
-        let mut entries = Vec::new();
-        let mut count = 0;
-        for entry in fs::Dir::read_from(&self.directory)? {
-            let entry = entry?;
-            let bytes = entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
+    pub fn session_ids(&self) -> io::Result<impl Iterator<Item = io::Result<String>> + '_> {
+        let entries = fs::Dir::read_from(&self.directory)?;
+        Ok(entries.filter_map(|entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return Some(Err(error.into())),
+            };
+            let name = entry.file_name().to_str().ok()?;
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return None;
             }
-            count += 1;
-            if count > 4096 {
-                return Err(io::Error::other("session_catalog_limit"));
-            }
-            if let Ok(name) = std::str::from_utf8(bytes) {
-                if name.is_empty()
-                    || name.len() > 64
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                {
-                    continue;
-                }
-                let meta = fs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                if fs::FileType::from_raw_mode(meta.st_mode) == fs::FileType::Directory {
-                    entries.push(name.into());
-                }
-            }
-        }
-        Ok(entries)
+            let meta = match fs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(meta) => meta,
+                Err(rustix::io::Errno::NOENT) => return None,
+                Err(error) => return Some(Err(error.into())),
+            };
+            (fs::FileType::from_raw_mode(meta.st_mode) == fs::FileType::Directory)
+                .then(|| Ok(name.to_owned()))
+        }))
     }
     pub fn info(&self, id: &str) -> io::Result<Option<String>> {
         use std::io::Read;

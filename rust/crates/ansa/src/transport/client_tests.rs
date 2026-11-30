@@ -690,10 +690,10 @@ fn two_generations_reuse_one_http2_tls_handshake() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn typed_rejection_reports_retry_then_attempt_on_the_same_jsonl_turn() {
+async fn retry_after_429_reports_attempt_on_the_same_jsonl_turn_and_runs_tool_once() {
     use crate::runtime::{
-        AgentMode, CommandPayload, EventPayload, Limits, Runtime, RuntimeCommand, RuntimeOptions,
-        Submit,
+        AgentMode, CommandPayload, EventPayload, Limits, Options as RuntimeOptions, Runtime,
+        RuntimeCommand, Submit,
     };
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
@@ -701,16 +701,34 @@ async fn typed_rejection_reports_retry_then_attempt_on_the_same_jsonl_turn() {
         .unwrap();
     let peer = thread::spawn(move || {
         let (mut socket, _) = server.accept().unwrap();
-        let limited = br#"{"error":{"type":"rate_limit_error"}}"#.as_slice();
+        let limited = br#"{"error":{"code":429,"message":"Too many requests"}}"#.as_slice();
+        let tools = std::fs::read(protocol_fixture("round1.sse")).unwrap();
         let success = std::fs::read(protocol_fixture("round2.sse")).unwrap();
-        for (headers, body) in [
-            ("429 Slow down\r\nContent-Type: application/json", limited),
+        let mut first = None;
+        for (round, (headers, body)) in [
+            (
+                "429 Slow down\r\nRetry-After: 1\r\nContent-Type: application/json",
+                limited,
+            ),
+            (
+                "200 OK\r\nContent-Type: text/event-stream",
+                tools.as_slice(),
+            ),
             (
                 "200 OK\r\nContent-Type: text/event-stream",
                 success.as_slice(),
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             consume_request(&mut socket);
+            if round == 0 {
+                first = Some(Instant::now());
+            }
+            if round == 1 {
+                assert!(first.unwrap().elapsed() >= Duration::from_secs(1));
+            }
             write!(
                 socket,
                 "HTTP/1.1 {headers}\r\nContent-Length: {}\r\n\r\n",
@@ -720,7 +738,7 @@ async fn typed_rejection_reports_retry_then_attempt_on_the_same_jsonl_turn() {
             socket.write_all(body).unwrap();
         }
     });
-    let tools = app::pure_tools().unwrap();
+    let (tools, executions) = registry();
     let request = ModelRequest::new(
         app::binding(),
         Epoch {
@@ -780,7 +798,7 @@ async fn typed_rejection_reports_retry_then_attempt_on_the_same_jsonl_turn() {
             assert_eq!(wire.usize_field("attempt"), Ok(2));
             timeline.push(wire.text_field("type").unwrap().to_owned());
             if timeline.len() == 1 {
-                assert_eq!(wire.usize_field("delay_ms"), Ok(250));
+                assert_eq!(wire.usize_field("delay_ms"), Ok(1000));
             }
         }
         if let EventPayload::FrontendSnapshot(view) = event.payload {
@@ -791,5 +809,6 @@ async fn typed_rejection_reports_retry_then_attempt_on_the_same_jsonl_turn() {
     runtime.join().await.unwrap();
     peer.join().unwrap();
     assert!(completed);
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(timeline, ["provider_retry", "provider_attempt"]);
 }

@@ -143,6 +143,19 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
                 .flatten()
         })
         .unwrap_or_default();
+    #[cfg(feature = "frontend-test-adapter")]
+    if request
+        .epoch
+        .instructions
+        .contains("You coordinate an approved plan")
+        && user.contains("Clarify the first line after restart")
+    {
+        let hold = std::path::Path::new("hold-clarification-decision");
+        while hold.exists() {
+            stop.check()?;
+            stop.wait(std::time::Duration::from_millis(15));
+        }
+    }
     let id = sha256(request.save()?.dump().as_bytes());
     const BLOCKED: &str = "A person needs to be present.";
     if lead

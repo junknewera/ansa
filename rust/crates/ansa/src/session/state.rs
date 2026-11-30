@@ -82,6 +82,9 @@ pub(super) fn displayed_handoff_question(text: &str) -> Option<String> {
 /// worker, intent, credential, executor or permission to resume the source.
 #[derive(Clone, Debug)]
 pub struct ForkSeed {
+    // This capability is issued only by a read-only main/fork archive. It is
+    // not serialized or inherited by subsequent forks.
+    pub(crate) refresh_instructions: bool,
     source_session: SessionId,
     source_turn: TurnId,
     request: Arc<Request>,
@@ -123,7 +126,8 @@ struct ForkContext {
 }
 impl PartialEq for ForkSeed {
     fn eq(&self, other: &Self) -> bool {
-        self.source_session == other.source_session
+        self.refresh_instructions == other.refresh_instructions
+            && self.source_session == other.source_session
             && self.source_turn == other.source_turn
             && self.request == other.request
             && Arc::ptr_eq(&self.transcript, &other.transcript)
@@ -141,6 +145,24 @@ impl ForkSeed {
     }
     pub fn request(&self) -> Result<Request> {
         Ok((*self.request).clone())
+    }
+    pub(crate) fn with_current_configuration(mut self, configuration: &Request) -> Result<Self> {
+        need(
+            self.refresh_instructions
+                && self.request.binding.account == configuration.binding.account
+                && self.request.binding.provider == configuration.binding.provider,
+            "session_provider_context",
+        )?;
+        self.request = Arc::new(
+            configuration
+                .clone()
+                .with_input(self.request.input.clone())?,
+        );
+        self.refresh_instructions = false;
+        let context = Arc::make_mut(&mut self.context);
+        context.budget = None;
+        context.draft_plan = None;
+        Ok(self)
     }
     pub(crate) fn draft_plan(&self) -> Option<&CompletedDraft> {
         self.context.draft_plan.as_ref()
@@ -884,6 +906,7 @@ impl State {
             })
             .transpose()?;
         Ok(ForkSeed {
+            refresh_instructions: false,
             source_session: self.session.clone(),
             source_turn: self
                 .turn

@@ -117,27 +117,42 @@ def response_text(event):
                    for part in item["content"] if part["type"] == "output_text")
 
 
+class PendingPause(TrialStopped):
+    """The last observed state can still be superseded while the process is live."""
+
+
+def pause_status(reason):
+    if reason in ("siwc_image_unsupported", "openrouter_image_unsupported"):
+        return "unsupported"
+    if reason.startswith(("http_", "auth_", "provider_", "openrouter_catalog")) or reason in (
+            "openrouter_auth", "openrouter_http", "openrouter_key_invalid", "openrouter_model",
+            "openrouter_provider", "openrouter_route_state", "siwc_structured_format_unconfirmed"):
+        return "infra_error"
+    return "failed"
+
+
 def completed_turn(events, match):
-    active = None
-    responses = []
+    active = response = pause = None
     for event in events:
         kind = event["kind"]
         if kind == "accepted":
             active = event if match(event) else None
-            responses.clear()
-        elif active and kind == "response":
-            responses.append(event)
-        elif active and kind == "done":
-            return active, responses[-1]
-        elif active and kind in ("pause", "cancel"):
-            reason = event.get("diagnostic", kind)
-            if reason in ("siwc_image_unsupported", "openrouter_image_unsupported"):
-                raise TrialStopped("unsupported", reason)
-            if reason.startswith(("http_", "auth_", "provider_", "openrouter_catalog")) or reason in (
-                    "openrouter_auth", "openrouter_http", "openrouter_key_invalid", "openrouter_model",
-                    "openrouter_provider", "openrouter_route_state", "siwc_structured_format_unconfirmed"):
-                raise TrialStopped("infra_error", reason)
-            raise TrialStopped("failed", reason)
+            response = pause = None
+        elif active and event.get("turn", active.get("turn")) == active.get("turn"):
+            if kind == "response":
+                response, pause = event, None
+            elif kind == "done":
+                if response is None:
+                    raise ValueError("completed turn has no admitted response")
+                return active, response
+            elif kind == "pause":
+                pause = event.get("diagnostic", kind)
+            elif kind == "resume":
+                pause = None
+            elif kind == "cancel":
+                raise TrialStopped("failed", "cancel")
+    if pause is not None:
+        raise PendingPause(pause_status(pause), pause)
     return None
 
 
@@ -166,6 +181,8 @@ def check_run_status(footer):
     if status.startswith(("Plan stopped", "Orchestration paused")):
         # A check whose effect is unknown cannot establish a model outcome.
         kind = "infra_error" if status == "Plan stopped (orchestration_check_effect_unknown)" else "failed"
+        if status.startswith("Orchestration paused"):
+            raise PendingPause(kind, status)
         raise TrialStopped(kind, status)
 
 
@@ -226,11 +243,18 @@ def capture(binary, root, home, workspace, env, arm, turns, deadline, git, input
 
     def wait(predicate, stage):
         while True:
+            frame = visible(screen)
+            try:
+                result = predicate(frame)
+            except PendingPause as error:
+                if error.status == "unsupported" or time.monotonic() >= deadline or screen.child.poll() is not None:
+                    # Keep the durable cause if the trial can no longer observe a recovery.
+                    raise TrialStopped(error.status, str(error)) from error
+                result = None
+            if result:
+                return result
             if time.monotonic() >= deadline:
                 raise TrialStopped("timeout", stage)
-            frame = visible(screen)
-            if (result := predicate(frame)):
-                return result
             if screen.child.poll() is not None:
                 raise TrialStopped("infra_error", f"ansa exited during {stage}")
             screen.drain(0.05)
@@ -253,6 +277,7 @@ def capture(binary, root, home, workspace, env, arm, turns, deadline, git, input
         if len(traces) != 1:
             raise ValueError("expected one fresh Carbon session")
         parent, rows = next(iter(traces.items()))
+        observations["parent_session"] = parent
         binding = rows[0]["configuration"]["binding"]
         if binding["requested_model"] != model:
             raise ValueError("unexpected initial model")
@@ -322,17 +347,20 @@ def capture(binary, root, home, workspace, env, arm, turns, deadline, git, input
 
             def drafted(frame):
                 offered = proposal(frame)
-                if not offered and "Plan paused" not in frame:
+                if not offered and "Plan paused" not in frame and "Agent paused" not in frame:
                     return None
+                result = completed_draft(parent_events(), previous)
+                return result if offered else None
+
+            def wait_for_draft(stage):
                 try:
-                    result = completed_draft(parent_events(), previous)
+                    return wait(drafted, stage)
                 except TrialStopped as error:
                     if error.status == "failed":
                         observations["plan_failure"] = str(error)
                     raise
-                return result if offered else None
 
-            turn, response = wait(drafted, "plan confirmation")
+            turn, response = wait_for_draft("plan confirmation")
             observations["first_visible_plan_seconds"] = round(time.monotonic() - requested_at, 3)
             plan = json.loads(response_text(response))
             if clarification:
@@ -349,7 +377,7 @@ def capture(binary, root, home, workspace, env, arm, turns, deadline, git, input
                 wait(lambda frame: ready() and "Enter a clarification for the plan" in frame,
                      "clarification composer")
                 submit(clarification["answer"])
-                _, response = wait(drafted, "plan after clarification")
+                _, response = wait_for_draft("plan after clarification")
                 plan = json.loads(response_text(response))
             frame = visible(screen)
             observations["plan_seconds"] = round(time.monotonic() - requested_at, 3)
@@ -364,13 +392,13 @@ def capture(binary, root, home, workspace, env, arm, turns, deadline, git, input
                 screen.send(b"\r")
 
                 def finished(frame):
+                    turn = completed_turn(parent_events(), lambda event: event["turn"].startswith("summary-"))
+                    if turn and ready() and "Ctrl+C stop" not in screen.vt.line(-2):
+                        return turn
                     check_run_status(screen.vt.line(-1))
                     if "Plan paused" in frame or "Agent paused" in frame:
-                        raise TrialStopped("failed", "orchestration stopped")
-                    turn = completed_turn(parent_events(), lambda event: event["turn"].startswith("summary-"))
-                    if not turn or not ready() or "Ctrl+C stop" in screen.vt.line(-2):
-                        return None
-                    return turn
+                        raise PendingPause("failed", "orchestration paused")
+                    return None
 
                 turn, response = wait(finished, "orchestration handoff")
                 handoff = json.loads(turn["text"])
