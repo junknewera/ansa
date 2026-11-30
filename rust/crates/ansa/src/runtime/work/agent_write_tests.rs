@@ -163,6 +163,21 @@ fn replayed_child_write_needs_explicit_recovery_before_parent_dispatch() {
     assert!(inspect(&reopened).is_some());
     reopened.apply(&resume).unwrap();
     assert!(inspect(&reopened).is_none());
+    let live_unknown: InspectWriter = Arc::new(|_, _, _| Ok((true, Some("child:op:7".into()))));
+    let blocked = writer_barrier(
+        &reopened.agent_writes,
+        Some(&live_unknown),
+        &edit,
+        false,
+        &Cancel::default(),
+    )
+    .expect("acknowledged effect cannot release a live writer");
+    assert_eq!(blocked.effects(), Effects::KnownResult);
+    assert!(
+        std::str::from_utf8(blocked.output())
+            .unwrap()
+            .contains("agent_still_writing")
+    );
     assert!(
         !reopened
             .turn

@@ -89,15 +89,7 @@ impl Factory {
             options.delegate_scope = Some(crate::runtime::DelegateScope {
                 active: receiver,
                 inspect_writer: Arc::new(move |id, origin, stop| {
-                    let (view, live) = inspector.assignment_view(&inspected_parent, id, stop)?;
-                    if view
-                        .origin_operation
-                        .as_deref()
-                        .is_some_and(|saved| saved != origin)
-                    {
-                        return Err("agent_origin_mismatch");
-                    }
-                    Ok((live, view.unknown_operation.clone()))
+                    inspector.inspect_agent_writer(&inspected_parent, id, origin, stop)
                 }),
                 cancel: Arc::new(move || {
                     // The tool executor holds this lock only for admission and publication.
@@ -317,21 +309,49 @@ impl Factory {
                 serde_json::json!({"agent_id":id,"command":command.0,"state":"queued"}).to_string(),
             ));
         }
-        let active = || {
-            self.live_delegates
-                .borrow()
-                .agents
-                .get(id)
-                .is_some_and(|agent| agent.parent == parent)
-        };
         if invocation.arguments.field("wait")?.boolean()? {
-            while active() {
+            while self.assignment_is_live(parent, id) {
                 stop.check()?;
                 stop.wait(Duration::from_millis(40));
             }
         }
         let (view, live) = self.assignment_view(parent, id, stop)?;
         view.status_outcome(id, invocation.arguments.usize_field("cursor")?, live)
+    }
+
+    fn assignment_is_live(&self, parent: &str, id: &str) -> bool {
+        self.live_delegates
+            .borrow()
+            .agents
+            .get(id)
+            .is_some_and(|agent| agent.parent == parent)
+    }
+
+    fn inspect_agent_writer(
+        &self,
+        parent: &str,
+        id: &str,
+        origin: &str,
+        stop: &Cancel,
+    ) -> Result<(bool, Option<String>)> {
+        let observed = self
+            .assignment_view(parent, id, stop)
+            .and_then(|(view, live)| {
+                if view
+                    .origin_operation
+                    .as_deref()
+                    .is_some_and(|saved| saved != origin)
+                {
+                    return Err("agent_origin_mismatch");
+                }
+                Ok((live, view.unknown_operation.clone()))
+            });
+        // A child with a failed journal can still be finishing a dispatched write.
+        // Keep the live fence until its worker has shut down and left the active set.
+        if observed.is_err() && self.assignment_is_live(parent, id) {
+            return Ok((true, Some(origin.into())));
+        }
+        observed
     }
 
     pub(super) fn assignment_view(
@@ -446,6 +466,84 @@ impl Factory {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unavailable_live_assignment_keeps_writer_fenced() {
+    let root = std::env::temp_dir().join(format!(
+        "ansa-unavailable-assignment-{}",
+        crate::auth::pkce::random_token(16).unwrap()
+    ));
+    ansa_linux::fs::create_private(&root).unwrap();
+    let settings = crate::config::load_agent_settings(&root, &root).unwrap();
+    let binding = app::binding();
+    let epoch = agent_epoch(&settings).unwrap();
+    let factory = Factory::new(
+        settings,
+        root.join("auth"),
+        true,
+        binding.account.clone(),
+        None,
+    );
+    let tools = crate::tools::registry::Registry::new().snapshot();
+    let request = Request::new(binding, epoch, tools.advertisement().clone(), vec![]).unwrap();
+    let mut child = Runtime::new(
+        "helper".into(),
+        request,
+        tools,
+        Arc::new(|_, _, _| Err("unexpected_generation")),
+        Limits::default(),
+        Options::default(),
+    )
+    .unwrap();
+    let reactor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    reactor.block_on(child.ready()).unwrap();
+    let id = "helper";
+    let parent = "parent";
+    let origin = "run:op:1";
+    factory.live_delegates.send_modify(|live| {
+        live.agents.insert(
+            id.into(),
+            LiveDelegate {
+                parent: parent.into(),
+                operation: origin.into(),
+                background: true,
+                line: super::super::carbon::AgentLine {
+                    id: id.into(),
+                    title: String::new(),
+                    state: String::new(),
+                    role: super::super::carbon::AgentRole::Implementation,
+                    model: String::new(),
+                    activity: String::new(),
+                    step: None,
+                    tool_calls: None,
+                },
+                control: Some((child.handle(), "unavailable".into())),
+            },
+        );
+    });
+    let stop = Cancel::default();
+    assert!(matches!(
+        factory.assignment_view(parent, id, &stop),
+        Err("agent_assignment_unavailable")
+    ));
+    assert_eq!(
+        factory.inspect_agent_writer(parent, id, origin, &stop),
+        Ok((true, Some(origin.into())))
+    );
+    reactor.block_on(child.shutdown()).unwrap();
+    factory.live_delegates.send_modify(|live| {
+        live.agents.remove(id);
+    });
+    assert!(
+        factory
+            .inspect_agent_writer(parent, id, origin, &stop)
+            .is_err()
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(test)]
