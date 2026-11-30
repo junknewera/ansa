@@ -935,11 +935,17 @@ def reopen_after_interrupted_edit(binary, adapter, root, home, cwd, screens):
             first.send(steering + '\r')
             until(first, lambda _: any(r['kind'] == 'queued' and r['text'] == steering for r in records(case_root)),
                   'steering durable before stream breaks')
-        # A null scripted reply feeds response.created and closes the SSE body.
-        answer(1, None)
+        in_flight = closing == 'sigterm-in-flight'
+        if not in_flight:
+            # Feed response.created and close the SSE body before the terminal event.
+            answer(1, None)
         if closing == 'one-shot':
             assert settle(first) == 1
             (case_root / 'one-shot-prompt').unlink()
+        elif in_flight:
+            # The provider still holds request 1 open. Shutdown must interrupt it.
+            assert not any(r['kind'] == 'pause' for r in records(case_root))
+            assert settle(first, signal.SIGTERM) == 128 + signal.SIGTERM
         else:
             until(first, lambda _: any(r['kind'] == 'pause' for r in records(case_root)), 'durable pause after EOF')
             until(first, lambda frame: 'paused' in frame.lower(), 'pause visible in Carbon')
@@ -952,7 +958,8 @@ def reopen_after_interrupted_edit(binary, adapter, root, home, cwd, screens):
             code = settle(first, sig)
             assert code == (128 + int(sig) if sig else 1), (closing, code)
         before = records(case_root)
-        assert sum(r['kind'] == 'pause' and r['diagnostic'] == 'response_premature_eof' for r in before) == 1
+        cause = 'session_interrupted' if in_flight else 'response_premature_eof'
+        assert [r['diagnostic'] for r in before if r['kind'] == 'pause'] == [cause], closing
         assert not any(r['kind'] in ('done', 'cancel') for r in before)
         (session,) = [d.name for d in (case_home / '.ansa/sessions').iterdir() if d.is_dir()]
         provider.rename(case_root / 'failed-provider')
@@ -979,7 +986,7 @@ def reopen_after_interrupted_edit(binary, adapter, root, home, cwd, screens):
         local(resumed, '/exit')
         assert settle(resumed) == 0
         observations[closing] = {'edits': 1, 'queued': 1, 'sent_steering_items': 1, 'done': 1}
-    for closing in ('exit', 'eof', 'sigterm', 'sighup', 'one-shot'):
+    for closing in ('sigterm-in-flight', 'exit', 'eof', 'sigterm', 'sighup', 'one-shot'):
         with tempfile.TemporaryDirectory(prefix='ansa-m4-', dir='/tmp') as directory:
             case_root = Path(directory)
             try:

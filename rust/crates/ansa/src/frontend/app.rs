@@ -913,9 +913,6 @@ pub fn siwc_carbon_fixture(root: &Path, session: Option<&str>) -> Result<i32> {
                             stop.check()?;
                             let bytes = std::fs::read(reply.join(stage))
                                 .map_err(|_| "fixture_progress_read")?;
-                            if !bytes.is_empty() {
-                                stop.request_event();
-                            }
                             feed(&bytes)?;
                             let hold = reply.join(format!("hold-{stage}"));
                             while hold.exists() {

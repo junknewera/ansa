@@ -445,7 +445,6 @@ fn perform_route(
                 .await.map_err(|_| "http_timeout")? {
                 let frame=frame.map_err(|_|"http_transfer")?;
                 if let Some(data)=frame.data_ref() {
-                    if generation && !data.is_empty() { stop.request_event(); }
                     count+=data.len();if count>request.body_limit{return Err("http_body_limit");}
                     if retry_status {
                         // Provider diagnostics are never passed to the SSE parser, UI or logs.

@@ -889,7 +889,7 @@ impl Owner {
             self.announced_retry = attempt;
             self.emit(EventPayload::ProviderRetry { attempt, delay_ms });
         }
-        if !timing.waiting_to_retry && attempt > self.announced_attempt {
+        if timing.retry_started.is_none() && attempt > self.announced_attempt {
             self.announced_attempt = attempt;
             if attempt > 1 {
                 self.emit(EventPayload::ProviderAttempt { attempt });
@@ -1030,6 +1030,45 @@ impl Owner {
         self.lease_stop = Some(lease_stop);
         self.snapshot(None);
         Ok(())
+    }
+    fn park_on_shutdown(&mut self) -> bool {
+        if self.phase == "paused" && self.resuming.is_none()
+            || self
+                .storing
+                .as_ref()
+                .is_some_and(|store| store.kind == Kind::Pause)
+        {
+            return true;
+        }
+        // The next model request is disposable. Its input and the effects
+        // of the preceding batch are already committed to the journal.
+        let after_tools = self.state.turn.as_ref().is_some_and(|turn| {
+            turn.stage == "generating"
+                && turn.intent.is_none()
+                && turn
+                    .results
+                    .iter()
+                    .chain(&turn.previous_results)
+                    .any(|result| {
+                        result.dispatched && result.result.effects() == Effects::KnownResult
+                    })
+        });
+        if !after_tools
+            || self.journal_identity.is_none()
+            || self.storage_failed
+            || self.recovery.is_some()
+            || self.cancelling.is_some()
+            || self.tool.is_some()
+            || self.active_delegates()
+            || self.state.configuration.final_format()
+                == Some(crate::provider::structured::FinalFormat::ChildResult)
+        {
+            return false;
+        }
+        if self.pending_pause.is_none() {
+            self.pause("session_interrupted");
+        }
+        true
     }
     fn cancel(&mut self, command: CommandId) {
         self.gate.cancel();
@@ -3029,10 +3068,7 @@ impl Owner {
                     }
                 }
                 self.queued.clear();
-                // Closing a client parks a durable pause. Only an explicit
-                // Cancel should consume its Resume action and queued steering.
-                let parked = self.phase == "paused" && self.resuming.is_none();
-                if self.can_cancel() && !parked {
+                if self.can_cancel() && !self.park_on_shutdown() {
                     self.cancel("shutdown".into());
                 } else {
                     self.gate.cancel();

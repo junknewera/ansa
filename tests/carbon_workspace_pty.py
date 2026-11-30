@@ -3225,7 +3225,7 @@ def stale_capture_batch(screen, root, cwd):
         reply(index, items)
         following = request(index + 1)
         if number == 0:
-            until(screen, lambda frame: re.search(r"0 s this request · last event 0 s ago · turn [2-9] s", frame),
+            until(screen, lambda frame: re.search(r"0 s this request · awaiting first event · turn [2-9] s", frame),
                   "second silent request starts fresh while the turn keeps its age")
         outputs = {entry["call_id"]: json.loads(entry["output"]) for entry in following["input"]
                    if entry.get("type") == "function_call_output"}

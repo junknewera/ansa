@@ -876,7 +876,8 @@ impl AuthManager {
                 Some(Box::new(move || stopped.cancelled())),
                 crate::benchmark_trace::unknown_response_event,
             )
-            .with_public_summaries(public_summaries);
+            .with_public_summaries(public_summaries)
+            .with_event_clock(cancel);
             streaming(
                 &request.json()?,
                 &Secret::new(record.text_field("access_token")?.to_owned()),
@@ -924,7 +925,8 @@ impl AuthManager {
             Some(Box::new(move || stopped.cancelled())),
             crate::benchmark_trace::unknown_response_event,
         )
-        .with_public_summaries(public_summaries);
+        .with_public_summaries(public_summaries)
+        .with_event_clock(cancel);
         stream.feed(reply.body.as_bytes())?;
         stream.finish()
     }

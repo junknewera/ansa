@@ -23,10 +23,10 @@ pub type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct RequestTiming {
     pub dispatched: Instant,
-    pub last_event: Instant,
+    pub last_event: Option<Instant>,
     pub sent: bool,
     pub retry: Option<(u32, u64)>,
-    pub waiting_to_retry: bool,
+    pub retry_started: Option<Instant>,
 }
 /// Cancellation and optional transport observations for one generation attempt.
 #[derive(Clone, Default)]
@@ -59,10 +59,10 @@ impl Cancel {
                 let previous = *state;
                 *state = Some(RequestTiming {
                     dispatched: now,
-                    last_event: now,
+                    last_event: None,
                     sent: previous.is_some_and(|r| r.sent),
                     retry: previous.and_then(|r| r.retry),
-                    waiting_to_retry: false,
+                    retry_started: None,
                 });
             });
         }
@@ -74,14 +74,13 @@ impl Cancel {
             request.send_modify(|state| {
                 let timing = state.get_or_insert(RequestTiming {
                     dispatched: now,
-                    last_event: now,
+                    last_event: None,
                     sent: false,
                     retry: None,
-                    waiting_to_retry: false,
+                    retry_started: None,
                 });
                 timing.retry = Some((attempt, delay_ms));
-                timing.last_event = now;
-                timing.waiting_to_retry = true;
+                timing.retry_started = Some(now);
             });
         }
     }
@@ -90,7 +89,6 @@ impl Cancel {
             request.send_if_modified(|state| {
                 if let Some(timing) = state {
                     timing.sent = true;
-                    timing.last_event = Instant::now();
                     return true;
                 }
                 false
@@ -99,11 +97,11 @@ impl Cancel {
     }
     pub fn request_event(&self) {
         if let Some(request) = &self.0.request {
-            // Readers sample the current timestamp once per display tick. Body chunks
+            // Readers sample the current timestamp once per display tick. Provider events
             // do not schedule snapshots or duplicate provider output.
             request.send_if_modified(|state| {
                 if let Some(timing) = state {
-                    timing.last_event = Instant::now();
+                    timing.last_event = Some(Instant::now());
                 }
                 false
             });

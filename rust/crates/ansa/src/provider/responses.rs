@@ -1033,6 +1033,7 @@ fn validate_item(
 pub struct ResponseStream {
     parser: Parser,
     reducer: Reducer,
+    event_clock: Option<crate::auth::Cancel>,
     closed: bool,
     cancelled: Option<Box<dyn Fn() -> bool>>,
 }
@@ -1051,6 +1052,7 @@ impl ResponseStream {
         Self {
             parser: Parser::new(limits),
             reducer,
+            event_clock: None,
             closed: false,
             cancelled,
         }
@@ -1066,6 +1068,10 @@ impl ResponseStream {
         stream.reducer.siwc = true;
         stream.reducer.on_unknown_event = Some(on_unknown_event);
         stream
+    }
+    pub(crate) fn with_event_clock(mut self, clock: &crate::auth::Cancel) -> Self {
+        self.event_clock = Some(clock.clone());
+        self
     }
     pub(crate) fn with_public_summaries(mut self, enabled: bool) -> Self {
         self.reducer.public_summaries = enabled;
@@ -1106,6 +1112,9 @@ impl ResponseStream {
                 self.closed = true;
                 return Err(e);
             }
+            if let Some(clock) = &self.event_clock {
+                clock.request_event();
+            }
             if self.cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
                 self.closed = true;
                 return Err("stream_cancelled");
@@ -1123,6 +1132,9 @@ impl ResponseStream {
         let events = self.parser.finish()?;
         for event in events {
             self.reducer.event(event)?;
+            if let Some(clock) = &self.event_clock {
+                clock.request_event();
+            }
             if self.cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
                 return Err("stream_cancelled");
             }

@@ -57,6 +57,19 @@ fn registry() -> (Arc<crate::tools::registry::Snapshot>, Arc<AtomicUsize>) {
         .unwrap();
     (registry.snapshot(), count)
 }
+fn model_request(tools: &crate::tools::registry::Snapshot) -> ModelRequest {
+    ModelRequest::new(
+        app::binding(),
+        Epoch {
+            id: "test".into(),
+            instructions: "test".into(),
+            exact_state: Json::parse("{}").unwrap(),
+        },
+        tools.advertisement().clone(),
+        vec![],
+    )
+    .unwrap()
+}
 fn consume_request(socket: &mut std::net::TcpStream) {
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -199,17 +212,7 @@ fn exercise(case: &str, h2: bool, siwc: bool) -> (Result<()>, usize, usize) {
     .with_root_certificates(roots)
     .with_no_client_auth();
     let (tools, count) = registry();
-    let model = ModelRequest::new(
-        app::binding(),
-        Epoch {
-            id: "test".into(),
-            instructions: "test".into(),
-            exact_state: Json::parse("{}").unwrap(),
-        },
-        tools.advertisement().clone(),
-        vec![],
-    )
-    .unwrap();
+    let model = model_request(&tools);
     let value = model.json().unwrap();
     let mut request = responses_request(&value, &Secret::new("synthetic-only".into()));
     match case {
@@ -500,6 +503,88 @@ fn loopback_request(
         },
     )
     .map(|_| ())
+}
+
+#[test]
+fn keepalives_and_partial_events_do_not_refresh_provider_progress() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}/v1/responses", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let sse = std::fs::read_to_string(protocol_fixture("round1.sse")).unwrap();
+    let (created, rest) = sse.split_once("\n\n").unwrap();
+    let (added, rest) = rest.split_once("\n\n").unwrap();
+    let parts = [
+        ": heartbeat\n\n",
+        created,
+        "\n\n",
+        ": keepalive\n\n",
+        added,
+        "\n\n",
+        rest,
+    ];
+    let ends: Vec<_> = parts
+        .iter()
+        .scan(0usize, |end, part| {
+            *end += part.len();
+            Some(*end)
+        })
+        .collect();
+    let (ack, received) = std::sync::mpsc::sync_channel(1);
+    let (stop, clock) = Cancel::default().observe_request();
+    thread::scope(|threads| {
+        threads.spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            consume_request(&mut socket);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                parts.iter().map(|p| p.len()).sum::<usize>()
+            )
+            .unwrap();
+            for part in parts {
+                socket.write_all(part.as_bytes()).unwrap();
+                received.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let mut stream = ResponseStream::new(model_request(&registry().0), Default::default())
+            .with_event_clock(&stop);
+        let mut bytes = 0;
+        let mut previous = None;
+        let mut phase = 0;
+        loopback_generation(&uri, &stop, Duration::from_secs(5), |data| {
+            assert_eq!(
+                clock.borrow().unwrap().last_event,
+                previous,
+                "raw HTTP data advanced the clock"
+            );
+            stream.feed(data)?;
+            bytes += data.len();
+            let current = clock.borrow().unwrap().last_event;
+            if bytes == ends[phase] {
+                match phase {
+                    0 | 1 => assert!(
+                        current.is_none(),
+                        "reported an event before the first SSE record"
+                    ),
+                    2 => assert!(current.is_some()),
+                    3 | 4 => assert_eq!(
+                        current, previous,
+                        "heartbeat or partial data reset event age"
+                    ),
+                    5 => assert!(current.unwrap() > previous.unwrap()),
+                    _ => {}
+                }
+                phase += 1;
+                ack.send(()).unwrap();
+            }
+            previous = current;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(phase, ends.len());
+        assert_eq!(stream.finish().unwrap().calls().len(), 1);
+    });
 }
 
 #[test]

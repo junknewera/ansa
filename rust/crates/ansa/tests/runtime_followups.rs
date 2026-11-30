@@ -2214,3 +2214,77 @@ async fn active_compaction_keeps_an_acknowledged_unknown_write_fenced() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     fixture::finish(&mut runtime).await;
 }
+
+#[tokio::test]
+async fn a_late_model_reply_after_exit_or_cancel_cannot_dispatch_another_tool() {
+    for explicit_cancel in [false, true] {
+        let root = fixture::Root::new();
+        let executions = Arc::new(AtomicUsize::default());
+        let gate = Arc::new(fixture::Gate::default());
+        let held = gate.clone();
+        let generation = AtomicUsize::default();
+        let provider: Generate = Arc::new(move |request, stop, _| {
+            let n = generation.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                held.hold(stop);
+            }
+            native::load(&fixture::response_with_offset(
+                request,
+                (n == 2).then_some("finished"),
+                usize::from(n < 2),
+                n,
+            ))
+        });
+        let options = Options {
+            directory: Some(root.journal()),
+            ..Options::default()
+        };
+        let open = || {
+            fixture::setup(
+                executions.clone(),
+                None,
+                provider.clone(),
+                Limits::default(),
+                options.clone(),
+            )
+        };
+        let mut runtime = open().await;
+        let handle = runtime.handle();
+        let target = fixture::submit(&handle, "start", "edit once", "turn").await;
+        gate.wait();
+        if explicit_cancel {
+            fixture::post(
+                &handle,
+                "stop",
+                CommandPayload::Cancel(target.clone()),
+                "turn",
+                PostStatus::Accepted,
+            )
+            .await;
+        }
+        // The provider returns a second, complete tool call after the gate closes.
+        handle.request_shutdown();
+        gate.release();
+        runtime.join().await.unwrap();
+        let mut reopened = open().await;
+        let handle = reopened.handle();
+        let view = fixture::snapshot(&handle, "view").await;
+        if explicit_cancel {
+            assert_eq!(view.state, "cancelled");
+        } else {
+            assert_eq!(view.state, "paused");
+            assert_eq!(view.diagnostic, "session_interrupted");
+            fixture::post(
+                &handle,
+                "resume",
+                CommandPayload::Resume(target),
+                "turn",
+                PostStatus::Accepted,
+            )
+            .await;
+            fixture::until(&handle, |p| matches!(p, EventPayload::Done)).await;
+        }
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        fixture::finish(&mut reopened).await;
+    }
+}

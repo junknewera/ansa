@@ -74,4 +74,5 @@ png = "0.18.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 tokio-rustls.workspace = true

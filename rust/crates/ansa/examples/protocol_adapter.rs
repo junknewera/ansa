@@ -182,6 +182,48 @@ fn json_probe(row: &Json) -> Json {
     }
     obj(out)
 }
+// The benchmark drives the same reducer as the corpus. Fixture parsing,
+// request construction, journal IO and result serialization are outside the clock.
+fn measure_stream(request: Request, row: &Json) -> Json {
+    use rustix::time::{ClockId, clock_gettime};
+    use std::{cell::Cell, rc::Rc, time::Instant};
+
+    let body = row.text_field("body").unwrap().as_bytes();
+    let first = Rc::new(Cell::new(None));
+    let preview = row.field("preview").unwrap().boolean().unwrap().then(|| {
+        let first = Rc::clone(&first);
+        Box::new(move |text: &str| {
+            if !text.is_empty() && first.get().is_none() {
+                first.set(Some(Instant::now()));
+            }
+            std::hint::black_box(text);
+        }) as Box<dyn FnMut(&str)>
+    });
+    let mut stream =
+        ResponseStream::new_for_adapter(request, sse::Limits::default(), preview, None);
+    let cpu = || {
+        let t = clock_gettime(ClockId::ThreadCPUTime);
+        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    };
+    let cpu_start = cpu();
+    let start = Instant::now();
+    stream.feed_for_adapter(body).unwrap();
+    let result = stream.finish_for_adapter().unwrap();
+    let elapsed_ns = start.elapsed().as_nanos();
+    let cpu_ns = cpu() - cpu_start;
+    let items: Vec<_> = result
+        .items()
+        .iter()
+        .map(|item| item.value().clone())
+        .collect();
+    let times = serde_json::json!({"wall_ns": elapsed_ns, "cpu_ns": cpu_ns, "calls": result.calls().len(),
+        "first_visible_ns": first.get().map(|t| t.duration_since(start).as_nanos())});
+    Json::parse(&times.to_string())
+        .unwrap()
+        .with("items", Json::array(items).unwrap())
+        .unwrap()
+}
+
 fn process(row: Json, counter: Arc<AtomicUsize>) -> Json {
     if row.text_field("op").ok() == Some("json") {
         return json_probe(&row);
@@ -237,6 +279,9 @@ fn process(row: Json, counter: Arc<AtomicUsize>) -> Json {
         ],
     )
     .unwrap();
+    if row.text_field("op").ok() == Some("measure_stream") {
+        return measure_stream(request, &row);
+    }
     if row.text_field("op").ok() == Some("admit_request") {
         let mut profile = request.json().unwrap();
         if let Ok(stream) = row.field("stream").and_then(Json::boolean) {

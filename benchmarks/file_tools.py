@@ -1,5 +1,6 @@
 """Compare file tools and rg/sed via the same Carbon PTY and synthetic SIWC provider."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 from datetime import datetime, timezone
 from importlib.metadata import version
@@ -130,7 +131,7 @@ def shell_steps():
         raise ValueError(f"unconfirmed shell edit {changed}")
 
 
-def serve(directory, screen, strategy):
+def serve(directory, screen, strategy, steps_for=native_steps):
     """Drive tool choices strictly from the request's own tool results."""
     captures, calls = [], []
     steps = None
@@ -146,7 +147,7 @@ def serve(directory, screen, strategy):
         request = json.loads(published.read_bytes())
         if steps is None:
             token = re.search(r"instruction_token is ([a-f0-9]{64})\.", request["instructions"])[1]
-            steps = shell_steps() if strategy == "shell" else native_steps(strategy, token)
+            steps = shell_steps() if strategy == "shell" else steps_for(strategy, token)
             results = None
         else:
             outputs = {entry["call_id"]: json.loads(entry["output"])
@@ -178,42 +179,53 @@ def serve(directory, screen, strategy):
             return captures, calls
 
 
-def trial(adapter, size, count, strategy, encoder):
+@contextmanager
+def carbon_fixture():
     with tempfile.TemporaryDirectory(prefix="ansa-m4-", dir="/tmp") as tmp:
         root = Path(tmp)
         home, cwd = roots(root)
         home.chmod(0o700)
         cwd.chmod(0o700)
         seed_siwc(home)
+        yield root, home, cwd
+
+
+def run_session(adapter, root, home, cwd, prompt, strategy, steps_for=native_steps):
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(root / "xdg"), "PATH": os.environ["PATH"],
+           "TERM": "xterm", "LC_ALL": "C", "NO_COLOR": "1", "ANSA_NO_ANIMATION": "1"}
+    provider = root / "file-benchmark"
+    provider.mkdir()
+    screen = Pty(str(adapter), root, home, cwd, "", size=(100, 30), base_env=env,
+                 argv=["--frontend-fixture", str(root), "siwc-carbon"])
+    screen.vt = Terminal(100, 30)
+    try:
+        # Cold VM startup precedes the measured interval.
+        until(screen, lambda _: ready(screen, "gpt-6.2-sol"), "Work session ready", timeout=25)
+        start = time.perf_counter()
+        screen.send(prompt + "\r")
+        captures, calls = serve(provider, screen, strategy, steps_for)
+        until(screen, lambda frame: DONE in frame and "Ctrl+C stop" not in screen.vt.line(-2),
+              "final answer in chat")
+        duration = time.perf_counter() - start
+        local(screen, "/exit")
+        exit_status = screen.finish()
+        if exit_status["exit"] or not exit_status["termios_restored"]:
+            raise RuntimeError("Carbon failed to exit cleanly")
+    finally:
+        screen.close()
+    if not completed(root, prompt):
+        raise ValueError("missing completed journal turn")
+    journal = records(root)
+    intents = [row["invocation"]["name"] for row in journal if row["kind"] == "intent"]
+    if intents != calls or sum(row["kind"] == "response" for row in journal) != len(captures):
+        raise ValueError("durable calls or response count do not match provider exchanges")
+    return captures, calls, duration
+
+
+def trial(adapter, size, count, strategy, encoder):
+    with carbon_fixture() as (root, home, cwd):
         expected = fixture(cwd, size, count)
-        env = {"HOME": str(home), "XDG_STATE_HOME": str(root / "xdg"), "PATH": os.environ["PATH"],
-               "TERM": "xterm", "LC_ALL": "C", "NO_COLOR": "1", "ANSA_NO_ANIMATION": "1"}
-        provider = root / "file-benchmark"
-        provider.mkdir()
-        screen = Pty(str(adapter), root, home, cwd, "", size=(100, 30), base_env=env,
-                     argv=["--frontend-fixture", str(root), "siwc-carbon"])
-        screen.vt = Terminal(100, 30)
-        try:
-            # Cold VM startup precedes the measured interval.
-            until(screen, lambda _: ready(screen, "gpt-6.2-sol"), "Work session ready", timeout=25)
-            start = time.perf_counter()
-            screen.send(PROMPT + "\r")
-            captures, calls = serve(provider, screen, strategy)
-            until(screen, lambda frame: DONE in frame and "Ctrl+C stop" not in screen.vt.line(-2),
-                  "final answer in chat")
-            duration = time.perf_counter() - start
-            local(screen, "/exit")
-            exit_status = screen.finish()
-            if exit_status["exit"] or not exit_status["termios_restored"]:
-                raise RuntimeError("Carbon failed to exit cleanly")
-        finally:
-            screen.close()
-        if not completed(root, PROMPT):
-            raise ValueError("missing completed journal turn")
-        journal = records(root)
-        intents = [row["invocation"]["name"] for row in journal if row["kind"] == "intent"]
-        if intents != calls or sum(row["kind"] == "response" for row in journal) != len(captures):
-            raise ValueError("durable calls or response count do not match provider exchanges")
+        captures, calls, duration = run_session(adapter, root, home, cwd, PROMPT, strategy)
         observed = {path: path.read_bytes() for path in cwd.rglob("*") if path.is_file()}
         if observed != expected:
             raise ValueError("edited workspace failed the byte-for-byte oracle")

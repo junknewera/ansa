@@ -2166,6 +2166,9 @@ impl State {
                                 || result.result.effects() == Effects::KnownResult),
                         "session_outcome_identity",
                     )?;
+                    // Historical journals bind writable helpers by invocation revision and
+                    // launch receipt, even without a lead-mode catalog on the parent.
+                    self.agent_writes.record(intent, &result)?;
                     if result.dispatched
                         && result.result.execution() == Execution::Succeeded
                         && current.receipt.mode.leads()
@@ -2175,7 +2178,6 @@ impl State {
                             Ok(DelegationRevision::V3 | DelegationRevision::V4)
                         )
                     {
-                        self.agent_writes.record(intent, &result)?;
                         match (intent.name.as_str(), intent.revision.as_str()) {
                             (delegation::START, "ansa_start_agent_v1") => {
                                 let receipt = Json::parse(result.result.output())?;

@@ -89,6 +89,7 @@ fn replayed_child_write_needs_explicit_recovery_before_parent_dispatch() {
     for event in &events {
         parent.apply(event).unwrap()
     }
+    assert!(parent.turn.as_ref().unwrap().unread_helpers.is_empty());
     let observed: InspectWriter = Arc::new(|id, origin, _| {
         assert_eq!((id, origin), ("child", "run:op:1"));
         Ok((false, Some("child:op:7".into())))
