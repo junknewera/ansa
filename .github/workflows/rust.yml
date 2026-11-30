@@ -54,7 +54,7 @@ jobs:
             --adapter rust/target/debug/examples/frontend_adapter --vocab "$RUNNER_TEMP/o200k_base.tiktoken" \
             --output "$RUNNER_TEMP/file-tools.json"
       - name: Save file tool measurements
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b488f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: file-tool-comparison
           path: ${{ runner.temp }}/file-tools.json

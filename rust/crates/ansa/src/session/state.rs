@@ -411,8 +411,12 @@ impl SavedTurn {
     pub(crate) fn repeats_unknown_call(&self, name: &str, arguments: &Json) -> bool {
         self.previous_results
             .iter()
-            .filter(|result| result.result.effects() == Effects::Unknown
-                && !self.withheld_operations.contains(result.result.operation_id()))
+            .filter(|result| {
+                result.result.effects() == Effects::Unknown
+                    && !self
+                        .withheld_operations
+                        .contains(result.result.operation_id())
+            })
             .any(|result| {
                 self.next.input.iter().any(|item| {
                     item.text_field("type") == Ok("function_call")
@@ -2224,7 +2228,7 @@ impl State {
                         current.legacy_tool_limits = false;
                     }
                     let next = if let Some(operation) = recovery {
-                        let next = current.recovery_request(operation)?;
+                        let mut next = current.recovery_request(operation)?;
                         if !automatic
                             && let Some(value) = current
                                 .results
@@ -2232,8 +2236,24 @@ impl State {
                                 .and_then(super::agent_writes::unknown_writer)
                         {
                             if self.agent_writes.unresolved(&value)
-                                && value.field("parent_tool_started").and_then(Json::boolean) == Ok(false) {
+                                && value.field("parent_tool_started").and_then(Json::boolean)
+                                    == Ok(false)
+                            {
                                 current.withheld_operations.insert(operation.into());
+                                let notice =
+                                    next.input.last_mut().ok_or("session_recovery_operation")?;
+                                *notice = Json::object(vec![
+                                    ("role", Json::string("user")?),
+                                    (
+                                        "content",
+                                        Json::string(&format!(
+                                            "The parent tool did not run. The writable helper {} has an unknown effect for {}. Inspect the workspace before continuing and do not repeat the helper's edit.",
+                                            value.text_field("agent_id")?,
+                                            value.text_field("unknown_operation")?
+                                        ))?,
+                                    ),
+                                ])?;
+                                next = next.with_input_bounds()?;
                             }
                             self.agent_writes.acknowledge(&value);
                         }
