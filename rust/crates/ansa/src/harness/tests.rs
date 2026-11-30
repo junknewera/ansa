@@ -463,3 +463,71 @@ fn legacy_inline_catalog_still_reads_the_exact_body() {
         "legacy body\n"
     );
 }
+
+#[test]
+fn nested_resource_uses_catalog_version_and_never_follows_paths_outside_skill() {
+    let home = Project::new();
+    let settings = AgentSettings::defaults(&home.0, &home.0);
+    let main = install_skill(&settings, "route", "Router", "Read references/guide.md");
+    let dir = main.parent().unwrap();
+    fs::create_dir(dir.join("references")).unwrap();
+    let guide = dir.join("references/guide.md");
+    fs::write(&guide, "old version").unwrap();
+    symlink(&main, dir.join("references/link")).unwrap();
+    fs::write(dir.join("references/empty"), []).unwrap();
+    fs::write(dir.join("references/logo"), [0xff, 0, 1]).unwrap();
+
+    let pin = select(&settings, None, None).unwrap().unwrap();
+    let mut epoch = agent_epoch(&settings).unwrap();
+    pin.attach(&mut epoch).unwrap();
+    let mut registry = Registry::new();
+    skills::register(&mut registry, Some(pin.clone())).unwrap();
+    let tools = registry.snapshot().read_only();
+    let request = Request::new(
+        Binding {
+            provider: "openai-siwc".into(),
+            account: "fixture".into(),
+            requested_model: "model".into(),
+            returned_model: "model".into(),
+        },
+        epoch,
+        tools.advertisement().clone(),
+        vec![],
+    )
+    .unwrap();
+    fs::write(&guide, "new version").unwrap();
+    let resumed = select(&settings, Some(&request), None).unwrap().unwrap();
+    let fresh = select(&settings, None, None).unwrap().unwrap();
+    assert_eq!(pin.revision, resumed.revision);
+    assert_ne!(fresh.revision, pin.revision);
+    let read = |profile: Arc<Pinned>, path: &str| {
+        let mut registry = Registry::new();
+        skills::register(&mut registry, Some(profile)).unwrap();
+        let tools = registry.snapshot().read_only();
+        let tool = tools.definition("read_skill_resource").unwrap();
+        let args =
+            Json::parse(&json!({"name":"route","path":path,"offset":0}).to_string()).unwrap();
+        serde_json::from_slice::<serde_json::Value>((tool.executor)(&args).output()).unwrap()
+    };
+    assert_eq!(
+        read(resumed.clone(), "references/guide.md")["body"],
+        "old version"
+    );
+    assert_eq!(
+        read(fresh.clone(), "references/guide.md")["body"],
+        "new version"
+    );
+    assert_eq!(read(fresh.clone(), "references/logo")["body"], "/wAB");
+    assert_eq!(
+        read(fresh.clone(), "references/empty")["next_offset"],
+        serde_json::Value::Null
+    );
+    for bad in [
+        "references/link",
+        "../SKILL.md",
+        "/etc/passwd",
+        "references/../SKILL.md",
+    ] {
+        assert!(read(fresh.clone(), bad).get("error").is_some());
+    }
+}

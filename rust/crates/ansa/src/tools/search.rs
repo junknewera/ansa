@@ -31,7 +31,8 @@ const CURSOR_BYTES: usize = 32 * 1024;
 const LEGACY_DESCRIPTION: &str = "Bounded literal search: mode=name or content, max_results 1..50. Nested instruction scopes are returned separately.";
 
 const V2_DESCRIPTION: &str = "Literal search by filename or file content. Returns up to max_results (1..50). Use next_cursor with the same path, query and mode until it is null, even after an empty page. Content matches include a byte offset for read_file. Nested AGENTS.md scopes are returned separately.";
-pub(super) const REVISION: &str = "ansa_search_v3";
+const V3_DESCRIPTION: &str = "Literal name/content search (1..50 matches). Repeat path, query and mode with next_cursor until null, even after an empty page. Hits include byte offsets and adjacent lines (256 bytes per side). Edit exact context or use read_file for more. Lists nested AGENTS.md scopes.";
+pub(super) const REVISION: &str = "ansa_search_v4";
 
 pub(super) fn descriptor(legacy: bool) -> Result<Descriptor> {
     let mut schema = super::files::schema(&[
@@ -57,7 +58,7 @@ pub(super) fn descriptor(legacy: bool) -> Result<Descriptor> {
         description: if legacy {
             LEGACY_DESCRIPTION
         } else {
-            "Literal name/content search (1..50 matches). Repeat path, query and mode with next_cursor until null, even after an empty page. Hits include byte offsets and adjacent lines (256 bytes per side). Edit exact context or use read_file for more. Lists nested AGENTS.md scopes."
+            "Literal name/content search (1..50 matches). Repeat path, query and mode with next_cursor until null. Hits include byte offsets and adjacent lines (256 bytes per side). Edit exact context or use read_file for more. Lists nested AGENTS.md scopes."
         }.into(),
         schema,
     })
@@ -69,6 +70,11 @@ pub(super) fn legacy_descriptor(current: &Descriptor, revision: &str) -> Option<
     }
     match revision {
         "ansa_local_v1" => descriptor(true).ok(),
+        "ansa_search_v3" => Some(Descriptor {
+            revision: revision.into(),
+            description: V3_DESCRIPTION.into(),
+            ..current.clone()
+        }),
         "ansa_search_v2" => Some(Descriptor {
             revision: revision.into(),
             description: V2_DESCRIPTION.into(),
@@ -317,14 +323,14 @@ impl Host {
     }
 
     pub fn search(&self, args: &Json, stop: &Cancel) -> Result<Outcome> {
-        self.search_version(args, stop, true)
+        self.search_version(args, stop, REVISION)
     }
 
     pub(super) fn search_version(
         &self,
         args: &Json,
         stop: &Cancel,
-        context: bool,
+        revision: &str,
     ) -> Result<Outcome> {
         let root = self.task_directory_path(args.text_field("path")?)?;
         let opened = Directory::open(root.clone(), vec![]).map_err(|_| "file_access_failed")?;
@@ -352,7 +358,7 @@ impl Host {
             return Err("file_search_cursor");
         }
         let mut page = Page {
-            context,
+            context: matches!(revision, REVISION | "ansa_search_v3"),
             matches: vec![],
             scopes: vec![],
             encoded: 0,
@@ -361,12 +367,25 @@ impl Host {
             maximum,
         };
         let mut visited = 0;
+        let mut scanned_before_page = 0;
         let mut buffer = vec![0; BLOCK + query.len() - 1];
         while !stack.is_empty() {
             if stop.cancelled() {
                 return Ok(error("cancelled"));
             }
-            if page.full() {
+            let scan_boundary = page.budget == 0 || visited == PAGE_ENTRIES || page.files == 256;
+            if scan_boundary
+                && page.matches.is_empty()
+                && page.scopes.is_empty()
+                && revision == REVISION
+            {
+                // Empty pages have no model decision. Keep the current directory/file cursor
+                // in the executor, retaining the ordinary cancellation and tree checks.
+                scanned_before_page += page.files;
+                page.files = 0;
+                page.budget = PAGE_BYTES;
+                visited = 0;
+            } else if page.full() {
                 break;
             }
             if let Some(position) = pending.as_mut() {
@@ -402,7 +421,11 @@ impl Host {
                 }
                 if finished {
                     pending = None;
-                } else {
+                } else if revision != REVISION
+                    || page.budget != 0
+                    || !page.matches.is_empty()
+                    || !page.scopes.is_empty()
+                {
                     break;
                 }
                 continue;
@@ -502,7 +525,7 @@ impl Host {
             ("matches", Json::array(page.matches)?),
             ("instruction_scopes", Json::array(page.scopes)?),
             ("truncated", b(truncated)),
-            ("files_scanned", n(page.files)),
+            ("files_scanned", n(scanned_before_page + page.files)),
             ("next_cursor", cursor),
         ])?))
     }
@@ -775,17 +798,7 @@ mod tests {
         log.write_all(b"needle at the end\n").unwrap();
 
         let first = fixture.search("content", "needle", s("").unwrap());
-        assert!(
-            first
-                .field("matches")
-                .unwrap()
-                .elements()
-                .unwrap()
-                .is_empty()
-        );
-        let cursor = first.field("next_cursor").unwrap().clone();
-        let next = fixture.search("content", "needle", cursor);
-        let matches = next.field("matches").unwrap().elements().unwrap();
+        let matches = first.field("matches").unwrap().elements().unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].usize_field("offset"), Ok(PAGE_BYTES - 2));
         assert_eq!(matches[0].usize_field("line"), Ok(1));
@@ -806,6 +819,29 @@ mod tests {
             following.text_field("error"),
             Ok("file_search_cursor_scope")
         );
+    }
+
+    #[test]
+    fn missing_literal_across_four_thousand_files_finishes_in_one_call() {
+        let fixture = Fixture::new();
+        for index in 0..4096 {
+            fs::write(
+                fixture.path.join(format!("source-{index}")),
+                b"short input\n",
+            )
+            .unwrap();
+        }
+        let result = fixture.search("content", "missing", s("").unwrap());
+        assert!(
+            result
+                .field("matches")
+                .unwrap()
+                .elements()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(result.field("next_cursor").unwrap().is_null());
+        assert_eq!(result.usize_field("files_scanned"), Ok(4096));
     }
 
     #[test]
@@ -879,11 +915,11 @@ mod tests {
             .iter()
             .find(|tool| tool.descriptor.name == "search_files")
             .unwrap();
-        for revision in ["ansa_local_v1", "ansa_search_v2"] {
+        for revision in ["ansa_local_v1", "ansa_search_v2", "ansa_search_v3"] {
             let saved = legacy_descriptor(&tool.descriptor, revision).unwrap();
             assert_eq!(
                 saved.schema.field("properties").unwrap().has("cursor"),
-                revision == "ansa_search_v2"
+                revision != "ansa_local_v1"
             );
             let mut registry = Registry::new();
             registry

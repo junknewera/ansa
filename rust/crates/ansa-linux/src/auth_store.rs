@@ -140,9 +140,15 @@ impl Directory {
         )?))
     }
     pub fn try_lock(&self) -> io::Result<Lock> {
+        self.try_lock_as(FlockOperation::NonBlockingLockExclusive)
+    }
+    pub fn try_shared_lock(&self) -> io::Result<Lock> {
+        self.try_lock_as(FlockOperation::NonBlockingLockShared)
+    }
+    fn try_lock_as(&self, operation: FlockOperation) -> io::Result<Lock> {
         let file = self.open_file("lock", OFlags::RDWR | OFlags::CREATE)?;
         guard(&file, false)?;
-        fs::flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        fs::flock(&file, operation)?;
         Ok(Lock { _file: file })
     }
     pub fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
@@ -232,6 +238,14 @@ impl Directory {
         fs::renameat(&*self.0, temporary.as_str(), &*self.0, name)?;
         self.0.sync_all()?;
         observe(Point::Replaced, name)
+    }
+    pub fn has_pending(&self) -> io::Result<bool> {
+        for entry in fs::Dir::read_from(&*self.0)? {
+            if entry?.file_name().to_bytes().starts_with(b"pending-") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn clean_pending(&self) -> io::Result<()> {
         for entry in fs::Dir::read_from(&*self.0)? {

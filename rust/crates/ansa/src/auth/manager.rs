@@ -564,15 +564,11 @@ impl AuthManager {
         }
         Ok(())
     }
-    pub fn access(&self, cancel: &Cancel, force_refresh: bool) -> Result<Lease> {
-        let _lock = self.store.lock(cancel)?;
-        self.store.clean()?;
+    fn verified_record(&self) -> Result<(Json, Json)> {
         if self.store.signed_out()? {
             return Err("auth_required");
         }
-        let watch = Watch::new(self.store.clone(), cancel)?;
-        let cancel = &watch.operation;
-        let mut record = self
+        let record = self
             .store
             .read("credentials.json")?
             .ok_or("auth_required")?;
@@ -590,6 +586,22 @@ impl AuthManager {
                 return Err("auth_account_mismatch");
             }
         }
+        Ok((record, saved))
+    }
+    pub fn access(&self, cancel: &Cancel, force_refresh: bool) -> Result<Lease> {
+        if !force_refresh {
+            let _lock = self.store.shared_clean(cancel)?;
+            let (record, _) = self.verified_record()?;
+            if record.usize_field("expires_at")? as u64 > (self.clock)().saturating_add(60) {
+                return Self::lease(&record);
+            }
+        }
+        // Another process may refresh between the read and the write lock.
+        let _lock = self.store.lock(cancel)?;
+        self.store.clean()?;
+        let (mut record, saved) = self.verified_record()?;
+        let watch = Watch::new(self.store.clone(), cancel)?;
+        let cancel = &watch.operation;
         let now = (self.clock)();
         if force_refresh || record.usize_field("expires_at")? as u64 <= now.saturating_add(60) {
             if now < record.usize_field("earliest_refresh_at")? as u64 {
@@ -627,9 +639,12 @@ impl AuthManager {
         if !plan_enabled(record.text_field("scope")?) {
             return Err("auth_plan_permission");
         }
+        Self::lease(&record)
+    }
+    fn lease(record: &Json) -> Result<Lease> {
         Ok(Lease {
             bearer: Secret::new(record.text_field("access_token")?.to_owned()),
-            account: account_id(&record)?,
+            account: account_id(record)?,
             session: record.text_field("session")?.to_owned(),
             expires_at: record.usize_field("expires_at")? as u64,
         })
@@ -639,8 +654,7 @@ impl AuthManager {
     }
     /// Status inspection never refreshes credentials or calls a provider.
     pub fn status_with_cancel(&self, cancel: &Cancel) -> Result<Status> {
-        let _lock = self.store.lock(cancel)?;
-        self.store.clean()?;
+        let _lock = self.store.shared_clean(cancel)?;
         let Some(record) = self.store.read("credentials.json")? else {
             return Ok(Status::default());
         };
@@ -659,7 +673,7 @@ impl AuthManager {
         })
     }
     pub fn current(&self, lease: &Lease) -> Result<bool> {
-        let _lock = self.store.lock(&Cancel::default())?;
+        let _lock = self.store.shared(&Cancel::default())?;
         let Some(record) = self.store.read("credentials.json")? else {
             return Ok(false);
         };
@@ -669,7 +683,7 @@ impl AuthManager {
             && record.text_field("session")? == lease.session)
     }
     pub fn hold_session(&self, session: &str, cancel: &Cancel) -> Result<Lock> {
-        let lock = self.store.lock(cancel)?;
+        let lock = self.store.shared(cancel)?;
         let record = self
             .store
             .read("credentials.json")?
@@ -740,7 +754,7 @@ impl AuthManager {
         cancel: &Cancel,
     ) -> Result<HttpReply> {
         self.store.observe(StorePoint::BeforeDispatch, "request")?;
-        let _lock = self.store.lock(cancel)?;
+        let _lock = self.store.shared(cancel)?;
         let record = self.admit_lease(lease)?;
         let watch = Watch::new(self.store.clone(), cancel)?;
         request.bearer = Some(Secret::new(record.text_field("access_token")?.to_owned()));
@@ -784,7 +798,7 @@ impl AuthManager {
         };
         if let Some(cached) = cached {
             cancel.check()?;
-            let _lock = self.store.lock(cancel)?;
+            let _lock = self.store.shared(cancel)?;
             self.admit_lease(&lease)?;
             cancel.check()?;
             return Ok(cached);
@@ -806,7 +820,7 @@ impl AuthManager {
         // entries cannot invalidate authorization for an otherwise valid model.
         catalog.field("models")?.elements()?;
         cancel.check()?;
-        let _lock = self.store.lock(cancel)?;
+        let _lock = self.store.shared(cancel)?;
         self.admit_lease(&lease)?;
         cancel.check()?;
         *self.models.lock().map_err(|_| "model_catalog_cache")? = Some(LiveModels {
@@ -851,7 +865,7 @@ impl AuthManager {
         }
         if let Some(streaming) = &self.streaming {
             self.store.observe(StorePoint::BeforeDispatch, "request")?;
-            let _lock = self.store.lock(cancel)?;
+            let _lock = self.store.shared(cancel)?;
             let record = self.admit_lease(&lease)?;
             let watch = Watch::new(self.store.clone(), cancel)?;
             let stopped = watch.operation.clone();
@@ -862,7 +876,8 @@ impl AuthManager {
                 Some(Box::new(move || stopped.cancelled())),
                 crate::benchmark_trace::unknown_response_event,
             )
-            .with_public_summaries(public_summaries);
+            .with_public_summaries(public_summaries)
+            .with_event_clock(cancel);
             streaming(
                 &request.json()?,
                 &Secret::new(record.text_field("access_token")?.to_owned()),
@@ -910,7 +925,8 @@ impl AuthManager {
             Some(Box::new(move || stopped.cancelled())),
             crate::benchmark_trace::unknown_response_event,
         )
-        .with_public_summaries(public_summaries);
+        .with_public_summaries(public_summaries)
+        .with_event_clock(cancel);
         stream.feed(reply.body.as_bytes())?;
         stream.finish()
     }

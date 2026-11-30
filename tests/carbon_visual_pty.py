@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import signal
 import tempfile
 import time
@@ -639,7 +640,7 @@ def inline_edit(binary, adapter, root, home, cwd, screens):
               'provider failure paused the request')
         assert 'Continue' in paused.vt.line(-1) and 'Ctrl+C' in paused.vt.line(-1)
         paused.send('PAUSED_NOTE Ж\r')
-        until(paused, lambda text: '◷ PAUSED_NOTE Ж' in text and paused.vt.line(-4) == '  ›',
+        until(paused, lambda text: '◷ Queued · PAUSED_NOTE Ж' in text and paused.vt.line(-4) == '  ›',
               'paused follow-up saved in the chat')
         assert sum(row['kind'] == 'accepted' for row in records(failed_root)) == 1
         assert [row['text'] for row in records(failed_root) if row['kind'] == 'queued'] == ['PAUSED_NOTE Ж']
@@ -866,11 +867,144 @@ def retry_after_edit(binary, adapter, root, home, cwd, screens):
     return {'accepted_turns': 1, 'edit_outcomes': 1}
 
 
+def reopen_after_interrupted_edit(binary, adapter, root, home, cwd, screens):
+    from carbon_workspace_pty import seed_siwc
+    observations = {}
+    archived = home / '.ansa/sessions'
+    archived.mkdir(parents=True)
+
+    def exercise(closing, case_root):
+        case_home, workspace = roots(case_root)
+        case_home.chmod(0o700)
+        workspace.chmod(0o700)
+        seed_siwc(case_home)
+        provider = case_root / 'file-benchmark'
+        provider.mkdir()
+        path = workspace / 'report.txt'
+        path.write_text('original\n')
+        prompt = 'Edit report.txt and confirm completion.'
+        steering = 'Include the exact marker RESTORED-' + closing
+        if closing == 'one-shot':
+            (case_root / 'one-shot-prompt').write_text(prompt)
+
+        def open_screen(session=None):
+            args = ['--frontend-fixture', str(case_root), 'siwc-carbon']
+            if session:
+                args.append(session)
+            panel = Pty(str(adapter), case_root, case_home, workspace, '', False, size=(112, 40), argv=args)
+            panel.vt = StyledTerminal(112, 40)
+            panel.label = closing + ('-reopened' if session else '-first')
+            panel.finished = None
+            panel.snapshots = {}
+            screens.append(panel)
+            return panel
+
+        def settle(panel, sig=None):
+            result = panel.finish(sig)
+            panel.finished = {key: value for key, value in result.items() if key != 'stdout_hex'}
+            assert result['termios_restored'] and result['flags_restored']
+            panel.close()
+            panel.closed = True
+            return result['exit']
+
+        def current_request(panel, number):
+            file = provider / f'request-{number}.json'
+            until(panel, lambda _: file.exists(), f'{closing} model request {number}', timeout=20)
+            return json.loads(file.read_bytes())
+
+        def answer(number, data):
+            tmp = provider / f'reply-{number}.tmp'
+            tmp.write_text(json.dumps(data))
+            tmp.rename(tmp.with_suffix('.json'))
+
+        first = open_screen()
+        if closing != 'one-shot':
+            until(first, lambda _: 'gpt-6.2-sol' in first.vt.line(-2), 'Work is ready')
+            first.send(prompt + '\r')
+        initial = current_request(first, 0)
+        token = re.search(r'instruction_token is ([a-f0-9]{64})\.', initial['instructions'])[1]
+        answer(0, [{'type': 'function_call', 'id': 'edit_item', 'call_id': 'edit_call',
+                    'namespace': 'omh', 'name': 'edit_file', 'status': 'completed',
+                    'arguments': json.dumps({'path': 'report.txt', 'instruction_token': token,
+                                             'old_text': 'original', 'new_text': 'applied once'})}])
+        after_edit = current_request(first, 1)
+        original_results = [i for i in after_edit['input'] if i.get('type') == 'function_call_output']
+        assert len(original_results) == 1 and json.loads(original_results[0]['output'])['applied'] is True
+        assert path.read_text() == 'applied once\n'
+        if closing != 'one-shot':
+            first.send(steering + '\r')
+            until(first, lambda _: any(r['kind'] == 'queued' and r['text'] == steering for r in records(case_root)),
+                  'steering durable before stream breaks')
+        in_flight = closing == 'sigterm-in-flight'
+        if not in_flight:
+            # Feed response.created and close the SSE body before the terminal event.
+            answer(1, None)
+        if closing == 'one-shot':
+            assert settle(first) == 1
+            (case_root / 'one-shot-prompt').unlink()
+        elif in_flight:
+            # The provider still holds request 1 open. Shutdown must interrupt it.
+            assert not any(r['kind'] == 'pause' for r in records(case_root))
+            assert settle(first, signal.SIGTERM) == 128 + signal.SIGTERM
+        else:
+            until(first, lambda _: any(r['kind'] == 'pause' for r in records(case_root)), 'durable pause after EOF')
+            until(first, lambda frame: 'paused' in frame.lower(), 'pause visible in Carbon')
+            snapshot(first, 'interrupted')
+            if closing == 'exit':
+                local(first, '/exit')
+            if closing == 'eof':
+                first.send(b'\x04')
+            sig = {'sigterm': signal.SIGTERM, 'sighup': signal.SIGHUP}.get(closing)
+            code = settle(first, sig)
+            assert code == (128 + int(sig) if sig else 1), (closing, code)
+        before = records(case_root)
+        cause = 'session_interrupted' if in_flight else 'response_premature_eof'
+        assert [r['diagnostic'] for r in before if r['kind'] == 'pause'] == [cause], closing
+        assert not any(r['kind'] in ('done', 'cancel') for r in before)
+        (session,) = [d.name for d in (case_home / '.ansa/sessions').iterdir() if d.is_dir()]
+        provider.rename(case_root / 'failed-provider')
+        provider.mkdir()
+        resumed = open_screen(session)
+        until(resumed, lambda frame: 'paused' in frame.lower() and 'Continue' in frame, 'recoverable pause reopened')
+        if closing == 'one-shot':
+            resumed.send(steering + '\r')
+            until(resumed, lambda _: any(r['kind'] == 'queued' and r['text'] == steering for r in records(case_root)),
+                  'steering after one-shot reopen persisted')
+        resumed.send('\r')
+        request = current_request(resumed, 0)
+        assert [i for i in request['input'] if i.get('type') == 'function_call_output'] == original_results
+        assert sum(i.get('content') == steering for i in request['input']) == 1
+        answer(0, [{'type': 'message', 'role': 'assistant', 'status': 'completed', 'id': 'final',
+                    'content': [{'type': 'output_text', 'text': 'Verified ' + steering}]}])
+        until(resumed, lambda _: completed(case_root, prompt), 'same request completed after restart')
+        snapshot(resumed, 'completed')
+        rows = records(case_root)
+        for kind in ('accepted', 'intent', 'outcome', 'resume', 'done', 'queued', 'steered'):
+            assert sum(r['kind'] == kind for r in rows) == 1, (closing, kind)
+        assert not any(r['kind'] == 'cancel' for r in rows)
+        assert path.read_text() == 'applied once\n'
+        local(resumed, '/exit')
+        assert settle(resumed) == 0
+        observations[closing] = {'edits': 1, 'queued': 1, 'sent_steering_items': 1, 'done': 1}
+    for closing in ('sigterm-in-flight', 'exit', 'eof', 'sigterm', 'sighup', 'one-shot'):
+        with tempfile.TemporaryDirectory(prefix='ansa-m4-', dir='/tmp') as directory:
+            case_root = Path(directory)
+            try:
+                exercise(closing, case_root)
+            finally:
+                for log in (case_root / 'home/.ansa/sessions').glob('*/part-*.log'):
+                    target = archived / f'{closing}-{log.parent.name}'
+                    target.mkdir(exist_ok=True)
+                    shutil.copyfile(log, target / log.name)
+    return observations
+
+
 def main():
     inventory = [('color-tool-selection-resize', colored_lifecycle),
                  ('theme-preview-persistence-dms', theme_preferences),
                  ('acknowledged-inline-edit-diff', inline_edit),
                  ('retry-after-saved-edit', retry_after_edit),
+                 ('reopen-after-interrupted-edit', reopen_after_interrupted_edit),
                  ('native-carbon-chart', native_chart),
                  ('native-carbon-dataset', dataset_chart)]
     parser = argparse.ArgumentParser()
@@ -890,7 +1024,7 @@ def main():
             continue
         began = time.monotonic()
         screens = []
-        uses_fixture = case in (inline_edit, retry_after_edit, native_chart, dataset_chart)
+        uses_fixture = case in (inline_edit, retry_after_edit, reopen_after_interrupted_edit, native_chart, dataset_chart)
         record = {'case': name, 'passed': False,
                   'executed_binary': str(adapter if uses_fixture else binary),
                   'executed_binary_sha256': adapter_hash if uses_fixture else binary_hash,

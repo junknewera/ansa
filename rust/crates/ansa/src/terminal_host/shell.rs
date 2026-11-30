@@ -40,13 +40,43 @@ pub(super) struct Shell {
     background: Vec<File>,
 }
 
+/// Keep the prefix for context and the newest bytes for compiler/test diagnostics.
+#[derive(Default)]
+struct CommandOutput {
+    prefix: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    total: u64,
+}
+impl CommandOutput {
+    fn push(&mut self, bytes: &[u8]) {
+        self.total = self.total.saturating_add(bytes.len() as u64);
+        let half = OUTPUT_BYTES / 2;
+        let keep = bytes.len().min(half - self.prefix.len());
+        self.prefix.extend_from_slice(&bytes[..keep]);
+        let rest = &bytes[keep..];
+        let retained = &rest[rest.len().saturating_sub(half)..];
+        let evict = (self.tail.len() + retained.len()).saturating_sub(half);
+        self.tail.drain(..evict);
+        self.tail.extend(retained);
+    }
+    fn render(&self) -> (String, bool) {
+        let truncated = self.total > OUTPUT_BYTES as u64;
+        let mut bytes = self.prefix.clone();
+        if truncated {
+            bytes.extend_from_slice(b"\n[... output omitted ...]\n");
+        }
+        bytes.extend(self.tail.iter());
+        (super::native::output_text(&bytes), truncated)
+    }
+}
+
 struct Run {
     operation: Id,
     pipe: Option<File>,
-    output: Vec<u8>,
-    truncated: bool,
+    output: CommandOutput,
     started: bool,
     exit_code: Option<i32>,
+    exit_bytes_remaining: Option<u64>,
     began: Instant,
     last_output: Option<Instant>,
     sample_time: Option<Instant>,
@@ -170,10 +200,10 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
         self.run = Some(Run {
             operation,
             pipe: Some(pipe),
-            output: Vec::new(),
-            truncated: false,
+            output: CommandOutput::default(),
             started: false,
             exit_code: None,
+            exit_bytes_remaining: None,
             began: Instant::now(),
             last_output: None,
             sample_time: None,
@@ -254,10 +284,11 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
                 if run.pipe.is_none()
                     && let Some(exit_code) = run.exit_code
                 {
+                    let (output, truncated) = run.output.render();
                     State::Finished {
                         exit_code,
-                        output: super::native::output_text(&run.output),
-                        truncated: run.truncated,
+                        output,
+                        truncated,
                     }
                 } else if run.started {
                     State::Running {
@@ -310,8 +341,22 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
         {
             let mut bytes = [0; 4096];
             let mut finish = None;
+            // The shell reports exit after its foreground writer has returned.
+            // Drain everything queued at that instant, even across poll budgets.
+            // A descendant can keep the FIFO open and write indefinitely.
+            if run.exit_code.is_some() && run.exit_bytes_remaining.is_none() {
+                run.exit_bytes_remaining = Some(ansa_linux::pty::pending_output(pipe)?);
+            }
             for _ in 0..4 {
-                match pipe.read(&mut bytes) {
+                if run.exit_bytes_remaining == Some(0) {
+                    finish = Some(true);
+                    break;
+                }
+                let limit = run
+                    .exit_bytes_remaining
+                    .unwrap_or(u64::MAX)
+                    .min(bytes.len() as u64) as usize;
+                match pipe.read(&mut bytes[..limit]) {
                     Ok(0) => {
                         if run.exit_code.is_some() {
                             finish = Some(false);
@@ -321,9 +366,10 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
                     Ok(count) => {
                         run.last_output = Some(Instant::now());
                         display(&bytes[..count]);
-                        let keep = count.min(OUTPUT_BYTES - run.output.len());
-                        run.output.extend_from_slice(&bytes[..keep]);
-                        run.truncated |= keep < count;
+                        run.output.push(&bytes[..count]);
+                        if let Some(remaining) = &mut run.exit_bytes_remaining {
+                            *remaining -= count as u64;
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         if run.exit_code.is_some() {
@@ -334,10 +380,7 @@ PS2='$(builtin printf "continue\n" > "$__ansa_directory/status")'"${PS2-> }"
                     Err(error) => return Err(error),
                 }
             }
-            // All foreground output precedes its exit report. A full read
-            // budget already exceeds the capture limit. Finish even when
-            // descendants keep refilling the FIFO without reaching EAGAIN.
-            if let Some(background) = finish.or_else(|| run.exit_code.map(|_| true)) {
+            if let Some(background) = finish {
                 if let Some(pipe) = run.pipe.take()
                     && background
                 {
@@ -414,6 +457,21 @@ mod tests {
     }
 
     #[test]
+    fn healthy_foreground_command_remains_running_after_thirty_minutes() {
+        let mut shell = Shell::prepare(&mut Command::new("bash"), false).unwrap();
+        shell.ready = true;
+        let operation = Id::try_from("long-build".to_owned()).unwrap();
+        shell.begin(operation.clone(), "make check").unwrap();
+        let run = shell.run.as_mut().unwrap();
+        run.started = true;
+        run.began -= Duration::from_secs(31 * 60);
+        assert!(
+            matches!(shell.state(Some(&operation)), State::Running { observation }
+            if observation.elapsed_secs >= 31 * 60)
+        );
+    }
+
+    #[test]
     fn continuation_prompt_consumes_input_without_releasing_bash() {
         let mut shell = Shell::prepare(&mut Command::new("bash"), false).unwrap();
         shell.raw_input(b"if true; then\r", true);
@@ -425,4 +483,18 @@ mod tests {
         shell.accept_report();
         assert!(matches!(shell.state(None), State::Ready));
     }
+}
+
+#[test]
+fn command_output_preserves_exit_diagnostics_and_short_output() {
+    let mut buf = CommandOutput::default();
+    buf.push(b"start\n");
+    assert_eq!(buf.render(), ("start\n".into(), false));
+    for _ in 0..5 {
+        buf.push(&[b'='; 4096]);
+    }
+    buf.push(b"error E123: final diagnostic");
+    let (text, truncated) = buf.render();
+    assert!(truncated && text.starts_with("start\n"));
+    assert!(text.ends_with("error E123: final diagnostic"));
 }

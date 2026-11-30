@@ -61,6 +61,7 @@ jobs:
           if-no-files-found: error
       - name: Check pinned skill completion, attachments, and event hooks
         run: |
+          python3 -B tests/carbon_skill_resource_pty.py --adapter rust/target/debug/examples/frontend_adapter
           python3 -B tests/carbon_skills_pty.py --binary rust/target/debug/ansa
           python3 -B tests/carbon_clipboard_pty.py rust/target/debug/examples/frontend_adapter
           python3 -B -m unittest discover -s tests -p test_hooks.py
@@ -81,7 +82,7 @@ jobs:
         run: |
           python3 -B tests/carbon_visual_pty.py --binary rust/target/debug/ansa \
             --fixture-binary rust/target/debug/examples/frontend_adapter \
-            --case acknowledged-inline-edit-diff --case retry-after-saved-edit \
+            --case acknowledged-inline-edit-diff --case retry-after-saved-edit --case reopen-after-interrupted-edit \
             --output "${RUNNER_TEMP}/carbon-visual"
       - name: Exercise Orchestrate+ through Carbon
         run: |
@@ -93,6 +94,7 @@ jobs:
             --case async-agent-cancel \
             --case async-agent-exit \
             --case siwc-orchestration-direct \
+            --case siwc-stale-capture-batch \
             --case siwc-direct-edit-check \
             --case siwc-terminal-progress \
             --case siwc-terminal-exec \
@@ -104,6 +106,7 @@ jobs:
             --case siwc-orchestrate-plus-budget-configured \
             --case siwc-orchestrate-plus-plan-only \
             --case siwc-orchestrate-plus-blocked \
+            --case siwc-orchestrate-plus-clarification \
             --case siwc-orchestrate-plus-implement \
             --case siwc-orchestrate-plus-blocked-rejected \
             --output "${RUNNER_TEMP}/carbon-plus"
@@ -116,8 +119,11 @@ jobs:
             --case slash-completion-help \
             --case file-mentions \
             --case session-agent-titles-restart \
+            --case archive-paging-and-slots \
             --case active-plan-clarification \
+            --case pending-plan-clarification-restart \
             --case orchestration-candidate \
+            --case orchestration-whitespace-repair \
             --case orchestration-review-resume \
             --case orchestration-review-resume-multiple \
             --output "${RUNNER_TEMP}/carbon-agent-navigation"

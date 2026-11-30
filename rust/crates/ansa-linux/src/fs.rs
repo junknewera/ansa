@@ -88,6 +88,13 @@ pub fn open_nofollow(path: &Path, flags: rustix::fs::OFlags) -> io::Result<File>
     }
     Ok(File::from(directory))
 }
+/// Read only the link text of the final entry, with every ancestor opened without following links.
+pub fn read_link_nofollow(path: &Path) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let entry = open_nofollow(path, rustix::fs::OFlags::PATH)?;
+    let value = rustix::fs::readlinkat(&entry, "", Vec::new())?;
+    Ok(std::ffi::OsString::from_vec(value.into_bytes()).into())
+}
 pub fn regular_single(file: &File) -> io::Result<bool> {
     let meta = file.metadata()?;
     Ok(meta.is_file() && meta.nlink() == 1)
@@ -131,11 +138,14 @@ impl DirectoryEntries {
     }
 
     pub fn open_regular(&self, name: &std::ffi::OsStr) -> io::Result<File> {
+        self.try_open_regular(name)?
+            .ok_or_else(|| io::Error::other("file_not_regular"))
+    }
+
+    /// Ignore entries with an unsupported type or a second hard link.
+    pub fn try_open_regular(&self, name: &std::ffi::OsStr) -> io::Result<Option<File>> {
         let file = self.open_entry(name, crate::local::read_flags())?;
-        if !regular_single(&file)? {
-            return Err(io::Error::other("file_not_regular"));
-        }
-        Ok(file)
+        Ok(regular_single(&file)?.then_some(file))
     }
 
     fn open_entry(&self, name: &std::ffi::OsStr, flags: rustix::fs::OFlags) -> io::Result<File> {
@@ -173,9 +183,16 @@ impl DirectoryEntries {
 }
 
 pub fn read_directory(path: &Path, follow_link_directories: bool) -> io::Result<DirectoryEntries> {
-    use rustix::fs::{Dir, OFlags};
+    use rustix::fs::OFlags;
     let directory = open_nofollow(path, OFlags::RDONLY | OFlags::DIRECTORY)?;
-    let entries = Dir::new(directory)?;
+    directory_entries(directory, follow_link_directories)
+}
+
+pub fn directory_entries(
+    directory: File,
+    follow_link_directories: bool,
+) -> io::Result<DirectoryEntries> {
+    let entries = rustix::fs::Dir::new(directory)?;
     Ok(DirectoryEntries {
         entries,
         follow_link_directories,

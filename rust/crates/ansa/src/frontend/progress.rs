@@ -254,6 +254,35 @@ impl Progress {
         } else {
             Self::phase(view, preview)
         };
+        if let Some(timing) = view.provider_activity.as_ref().and_then(|a| *a.0.borrow()) {
+            if let Some((attempt, delay)) = timing.retry
+                && let Some(started) = timing.retry_started
+            {
+                return format!(
+                    "Retrying provider · attempt {attempt} in {} ms",
+                    delay.saturating_sub(now.saturating_duration_since(started).as_millis() as u64)
+                );
+            }
+            let attempt = timing
+                .retry
+                .map(|(attempt, _)| format!(" · attempt {attempt}"))
+                .unwrap_or_default();
+            let request = now.saturating_duration_since(timing.dispatched).as_secs();
+            let event = timing.last_event.map_or_else(
+                || "awaiting first event".to_owned(),
+                |last| {
+                    format!(
+                        "last event {} s ago",
+                        now.saturating_duration_since(last).as_secs()
+                    )
+                },
+            );
+            let turn = self
+                .elapsed()
+                .map(|total| format!(" · turn {total}"))
+                .unwrap_or_default();
+            return format!("{phase} · {request} s this request{attempt} · {event}{turn}");
+        }
         self.clock.as_ref().map_or_else(
             || phase.to_owned(),
             |clock| {
@@ -376,6 +405,7 @@ mod tests {
             state: "generating".into(),
             request: Some("request".into()),
             worker_busy: true,
+            provider_activity: None,
             completed_tools: 0,
             text: String::new(),
             diagnostic: String::new(),
@@ -394,6 +424,34 @@ mod tests {
             preview: None,
         }
     }
+    #[test]
+    fn retry_countdown_and_next_attempt_have_independent_event_clocks() {
+        let progress = Progress::default();
+        let mut view = view();
+        let (stop, activity) = crate::auth::Cancel::default().observe_request();
+        view.provider_activity = Some(ProviderActivity(activity.clone()));
+        stop.request_dispatched();
+        stop.request_sent();
+        stop.request_event();
+        let first_event = activity.borrow().unwrap().last_event.unwrap();
+        stop.request_retry(2, 1000);
+        let retry = activity.borrow().unwrap();
+        let started = retry.retry_started.unwrap();
+        assert_eq!(retry.last_event, Some(first_event));
+        assert_eq!(
+            progress.live_label(&view, false, None, started + Duration::from_millis(200)),
+            "Retrying provider · attempt 2 in 800 ms"
+        );
+        stop.request_dispatched();
+        stop.request_sent();
+        let next = activity.borrow().unwrap();
+        assert_eq!(next.last_event, None);
+        assert_eq!(
+            progress.live_label(&view, false, None, next.dispatched + Duration::from_secs(3)),
+            "waiting for model · 3 s this request · attempt 2 · awaiting first event"
+        );
+    }
+
     #[test]
     fn elapsed_covers_rounds_freezes_at_done_and_does_not_claim_restart_time() {
         let start = Instant::now();

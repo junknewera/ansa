@@ -2,9 +2,9 @@
 use crate::auth::Cancel;
 use std::{
     fs::File,
-    io::{ErrorKind, Read},
+    io::{self, BufRead, BufReader, ErrorKind, Read},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -22,16 +22,9 @@ pub(crate) enum GitOutput {
     Missing,
     TooLarge,
 }
-pub(crate) fn run(
-    cwd: &Path,
-    args: &[&str],
-    input: Option<File>,
-    limit: usize,
-    timeout: Duration,
-    stop: &Cancel,
-) -> Result<GitOutput, &'static str> {
-    stop.check().map_err(|_| "workspace_cancelled")?;
-    let child = Command::new("git")
+fn command(cwd: &Path, args: &[&str], input: Option<File>) -> Command {
+    let mut command = Command::new("git");
+    command
         .args([
             "--no-pager",
             "--no-optional-locks",
@@ -51,9 +44,109 @@ pub(crate) fn run(
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(input.map_or_else(Stdio::null, Stdio::from))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stdout(Stdio::piped());
+    command
+}
+
+/// Bulk snapshot data goes directly through a fixed-size read buffer. Timeouts
+/// bound a stalled Git process; ongoing reads renew the idle deadline.
+pub(crate) fn stream<T>(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<File>,
+    timeout: Duration,
+    stop: &Cancel,
+    consume: impl FnOnce(&mut dyn BufRead) -> Result<T, &'static str>,
+) -> Result<(T, ExitStatus), &'static str> {
+    stop.check().map_err(|_| "workspace_cancelled")?;
+    let mut child = GitChild(
+        command(cwd, args, input)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == ErrorKind::NotFound {
+                    "worktree_git_unavailable"
+                } else {
+                    "workspace_git_spawn"
+                }
+            })?,
+    );
+    let pipe = child.0.stdout.take().ok_or("workspace_git_output")?;
+    ansa_linux::managed::nonblocking(&pipe).map_err(|_| "workspace_git_output")?;
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        Pipe {
+            pipe,
+            stop,
+            timeout,
+            deadline: Instant::now() + timeout,
+            failure: None,
+        },
+    );
+    let read = consume(&mut reader);
+    stop.check().map_err(|_| "workspace_cancelled")?;
+    if let Some(code) = reader.get_ref().failure {
+        return Err(code);
+    }
+    let value = read?;
+    // A consumer must read to EOF. Dropping the read end makes an inadvertently
+    // unread stream fail instead of deadlocking its writer during wait.
+    drop(reader);
+    let deadline = Instant::now() + timeout;
+    loop {
+        stop.check().map_err(|_| "workspace_cancelled")?;
+        if let Some(status) = child.0.try_wait().map_err(|_| "workspace_git_wait")? {
+            return Ok((value, status));
+        }
+        if Instant::now() >= deadline {
+            return Err("workspace_git_timeout");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+struct Pipe<'a> {
+    pipe: ChildStdout,
+    stop: &'a Cancel,
+    timeout: Duration,
+    deadline: Instant,
+    failure: Option<&'static str>,
+}
+impl Read for Pipe<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.stop.cancelled() {
+                self.failure = Some("workspace_cancelled");
+                return Err(io::Error::other("workspace_cancelled"));
+            }
+            match self.pipe.read(buf) {
+                Ok(count) => {
+                    self.deadline = Instant::now() + self.timeout;
+                    return Ok(count);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= self.deadline {
+                        self.failure = Some("workspace_git_timeout");
+                        return Err(io::Error::other("workspace_git_timeout"));
+                    }
+                    ansa_linux::managed::wait_readable(&self.pipe, Duration::from_millis(25))?
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+}
+pub(crate) fn run(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<File>,
+    limit: usize,
+    timeout: Duration,
+    stop: &Cancel,
+) -> Result<GitOutput, &'static str> {
+    stop.check().map_err(|_| "workspace_cancelled")?;
+    let child = command(cwd, args, input).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(child) => GitChild(child),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(GitOutput::Missing),

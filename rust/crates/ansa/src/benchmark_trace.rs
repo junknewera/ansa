@@ -11,6 +11,7 @@ use std::{
 };
 
 static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static SPAN_ORIGIN: OnceLock<Instant> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -33,6 +34,12 @@ fn record(value: serde_json::Value) {
     }
 }
 
+fn span_start() -> (Instant, u128) {
+    let origin = SPAN_ORIGIN.get_or_init(Instant::now);
+    let start = Instant::now();
+    (start, start.duration_since(*origin).as_nanos())
+}
+
 pub(crate) fn generation<T>(
     session: &str,
     phase: &'static str,
@@ -53,13 +60,15 @@ pub(crate) fn generation<T>(
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
     let restore = Restore(GENERATION.with(|value| value.replace(Some(id.clone()))));
-    let started = Instant::now();
+    record(serde_json::json!({"kind":"generation_start","id":id,"session":session}));
+    let (started, start_ns) = span_start();
     let result = run();
-    let elapsed = started.elapsed().as_secs_f64();
+    let elapsed = started.elapsed();
     drop(restore);
     record(
         serde_json::json!({"kind":"generation","session":session,"id":id,"phase":phase,
-                              "seconds":elapsed,"error":result.as_ref().err()}),
+                              "seconds":elapsed.as_secs_f64(), "process":std::process::id(),
+                              "start_ns":start_ns, "end_ns":start_ns + elapsed.as_nanos(),"error":result.as_ref().err()}),
     );
     result
 }
@@ -84,6 +93,17 @@ pub(crate) fn http<T>(run: impl FnOnce() -> Result<T, &'static str>) -> Result<T
 
 pub(crate) fn http_sent() {
     http_event("http_sent");
+}
+
+pub(crate) fn provider_retry(attempt: u32, delay_ms: u64) {
+    if path().is_some() {
+        GENERATION.with(|slot| {
+            if let Some(id) = slot.borrow().as_ref() {
+                record(serde_json::json!({"kind":"provider_retry","id":id,
+                    "attempt":attempt,"delay_ms":delay_ms}));
+            }
+        });
+    }
 }
 
 pub(crate) fn connect_retry() {
@@ -122,10 +142,12 @@ pub(crate) fn tool<T>(operation: &str, run: impl FnOnce() -> T) -> T {
     if path().is_none() {
         return run();
     }
-    let started = Instant::now();
+    let (started, start_ns) = span_start();
     let result = run();
+    let elapsed = started.elapsed();
     record(serde_json::json!({"kind":"tool","operation":operation,
-                              "seconds":started.elapsed().as_secs_f64()}));
+                              "seconds":elapsed.as_secs_f64(), "process":std::process::id(),
+                              "start_ns":start_ns, "end_ns":start_ns + elapsed.as_nanos()}));
     result
 }
 
@@ -139,6 +161,7 @@ mod tests {
         const CHILD: &str = "ANSA_TEST_EVENT_TRACE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             generation("test", "generate", || {
+                crate::auth::Cancel::default().request_retry(2, 75);
                 unknown_response_event("response.example.delta");
                 unknown_response_event("private_payload");
                 unknown_response_event("response.example\nprivate text");
@@ -166,11 +189,19 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(rows.len(), 4);
-        let id = rows[3]["id"].as_str().unwrap();
+        assert_eq!(rows.len(), 6);
+        let id = rows[5]["id"].as_str().unwrap();
         assert!(!id.is_empty());
-        assert_eq!(rows[3]["kind"], "generation");
-        for (row, ty) in rows
+        assert_eq!(
+            rows[0],
+            serde_json::json!({"kind":"generation_start","id":id,"session":"test"})
+        );
+        assert_eq!(
+            rows[1],
+            serde_json::json!({"kind":"provider_retry","id":id,"attempt":2,"delay_ms":75})
+        );
+        assert_eq!(rows[5]["kind"], "generation");
+        for (row, ty) in rows[2..]
             .iter()
             .zip([Some("response.example.delta"), None, None])
         {

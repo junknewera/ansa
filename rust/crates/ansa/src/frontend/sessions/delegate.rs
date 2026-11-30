@@ -86,21 +86,41 @@ impl Factory {
             let scope = jobs.clone();
             let inspector = self.clone();
             let inspected_parent = parent.clone();
-            options.delegate_scope = Some(crate::runtime::DelegateScope {
-                active: receiver,
-                inspect_writer: Arc::new(move |id, origin, stop| {
-                    inspector.inspect_agent_writer(&inspected_parent, id, origin, stop)
-                }),
-                cancel: Arc::new(move || {
-                    // The tool executor holds this lock only for admission and publication.
-                    // If publication is in progress, its worker/registry update wakes the owner.
-                    if let Ok(jobs) = scope.try_lock() {
-                        for job in &jobs.0 {
-                            job.stop.cancel();
+            let observer = self.clone();
+            let observed_parent = parent.clone();
+            options.delegate_scope =
+                Some(crate::runtime::DelegateScope {
+                    active: receiver,
+                    report: Arc::new(move |id, stop| {
+                        let (view, live) = observer.assignment_view(&observed_parent, id, stop)?;
+                        if live {
+                            return Err("agent_still_running");
                         }
-                    }
-                }),
-            });
+                        let report = view.report.as_ref().map(|report| {
+                            serde_json::json!({
+                                "status": report.status,
+                                "summary": crate::context::token_prefix(&report.summary, 500),
+                                "findings": super::super::orchestration::report_excerpts(report),
+                            })
+                        });
+                        Json::parse(&serde_json::json!({
+                        "agent_id": id, "state": view.state, "active": false, "report": report,
+                            "unknown_operation": view.unknown_operation,
+                    }).to_string())
+                    }),
+                    inspect_writer: Arc::new(move |id, origin, stop| {
+                        inspector.inspect_agent_writer(&inspected_parent, id, origin, stop)
+                    }),
+                    cancel: Arc::new(move || {
+                        // The tool executor holds this lock only for admission and publication.
+                        // If publication is in progress, its worker/registry update wakes the owner.
+                        if let Ok(jobs) = scope.try_lock() {
+                            for job in &jobs.0 {
+                                job.stop.cancel();
+                            }
+                        }
+                    }),
+                });
             options.delegate = Some(Arc::new(move |source, roles, invocation, stop| {
                 if matches!(
                     invocation.name.as_str(),
@@ -454,14 +474,17 @@ impl Factory {
         parent: &str,
         id: &str,
         command: &CommandId,
+        require_sent: bool,
         stop: &Cancel,
     ) -> Result<()> {
         loop {
             let (view, live) = self.assignment_view(parent, id, stop)?;
             match view.delivery(command) {
                 Some("delivered") => return Ok(()),
+                Some("included") if !require_sent => return Ok(()),
+                Some("included") if !live => return Err("provider_send_unconfirmed"),
                 // Admission may have replied before its journal append reaches the projection.
-                None | Some("queued") if live => stop.wait(Duration::from_millis(100)),
+                None | Some("queued" | "included") if live => stop.wait(Duration::from_millis(100)),
                 _ => return Err("agent_message_undelivered"),
             }
         }

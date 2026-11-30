@@ -1267,6 +1267,7 @@ mod tests {
             state: "executing".into(),
             request: Some("request".into()),
             worker_busy: true,
+            provider_activity: None,
             completed_tools: 0,
             text: String::new(),
             diagnostic: String::new(),

@@ -252,6 +252,25 @@ pub fn encode(event: &RuntimeEvent) -> Json {
         EventPayload::FollowupQueued { command } => {
             ("followup_queued", vec![("command_id", s(&command.0))])
         }
+        EventPayload::ProviderRetry { attempt, delay_ms } => (
+            "provider_retry",
+            vec![
+                ("attempt", n(u64::from(*attempt))),
+                ("delay_ms", n(*delay_ms)),
+            ],
+        ),
+        EventPayload::ProviderAttempt { attempt } => (
+            "provider_attempt",
+            vec![("attempt", n(u64::from(*attempt)))],
+        ),
+        EventPayload::FollowupIncluded { commands } => (
+            "followup_included",
+            vec![(
+                "command_ids",
+                Json::array(commands.iter().map(|id| s(&id.0)).collect())
+                    .expect("bounded commands"),
+            )],
+        ),
         EventPayload::FollowupDelivered { commands } => (
             "followup_delivered",
             vec![(

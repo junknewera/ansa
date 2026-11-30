@@ -20,6 +20,7 @@ pub mod provider;
 pub mod tools;
 // File-tool admission reuses the same compiled spool descriptor and page reader.
 #[path = "../src/process/git.rs"]
+#[allow(dead_code)] // The parity harness uses Git metadata only.
 pub(crate) mod git;
 #[path = "../src/process/output_spool.rs"]
 #[allow(dead_code)]

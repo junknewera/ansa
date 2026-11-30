@@ -31,6 +31,31 @@ fn setup() -> (
     let factory = factory(&temp, auth.clone());
     (temp, server, auth, factory)
 }
+#[test]
+fn two_live_executions_share_admission_and_logout_revokes_both() {
+    let (_temp, _, auth, _) = setup();
+    let stop = Cancel::default();
+    let session = auth.access(&stop, false).unwrap().session;
+    let a = auth.hold_execution(&session, &stop).unwrap();
+    let b = auth.hold_execution(&session, &stop).unwrap();
+    assert!(auth.status().unwrap().logged_in);
+    assert_eq!(auth.access(&stop, false).unwrap().session, session);
+    let other = auth.clone();
+    let logout = std::thread::spawn(move || other.logout(&Cancel::default()));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !a.cancel().cancelled() || !b.cancel().cancelled() {
+        assert!(
+            std::time::Instant::now() < until,
+            "logout missed an execution"
+        );
+        std::thread::yield_now();
+    }
+    drop(a);
+    assert!(!logout.is_finished(), "logout bypassed the second lease");
+    drop(b);
+    assert!(logout.join().unwrap().unwrap());
+    assert!(auth.access(&stop, false).is_err());
+}
 fn factory(temp: &fixture::Temp, auth: Arc<AuthManager>) -> Factory {
     for name in ["home", "workspace"] {
         ansa_linux::fs::create_private(&temp.root.join(name)).unwrap();

@@ -4,9 +4,8 @@ use std::{
     time::Duration,
 };
 
-/// The SIWC store lease spans a model response or a tool execution. Wait
-/// outside the store so an overlapping workspace request cannot time out
-/// behind an operation owned by this process.
+/// Prioritize interactive admission. The independent shared store lease and
+/// logout watcher protect each admitted stream/tool through completion.
 #[derive(Clone, Default)]
 pub(in crate::frontend) struct SiwcLane(Arc<(Mutex<State>, Condvar)>);
 

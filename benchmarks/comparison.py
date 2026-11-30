@@ -112,17 +112,35 @@ def grade_plan(plan, requirements, start_available):
     return {"status": "pass" if all(criteria.values()) else "fail", "criteria": criteria}
 
 
+def busy_seconds(spans):
+    """Union of provider/tool intervals in one process's monotonic clock domain."""
+    if not spans or any("start_ns" not in row or "end_ns" not in row or "process" not in row
+                        for row in spans) or len({row["process"] for row in spans}) != 1:
+        return None
+    busy = end = 0
+    for start, stop in sorted((row["start_ns"], row["end_ns"]) for row in spans):
+        require(type(start) is int and type(stop) is int and 0 <= start <= stop, "invalid timing span")
+        busy += max(0, stop - max(end, start))
+        end = max(end, stop)
+    return busy / 1e9
+
+
 def trace_metrics(path, traces):
     require(path.stat().st_size <= 4 * 1024 * 1024, "benchmark timing evidence exceeds limit")
     events = [json.loads(line) for line in path.read_text().splitlines()]
     generations = {row["id"]: row for row in events if row["kind"] == "generation"}
+    starts = {row["id"] for row in events if row["kind"] == "generation_start"}
+    retries = [row for row in events if row["kind"] == "provider_retry"]
     http = [row for row in events if row["kind"] == "http"]
     sent = [row for row in events if row["kind"] == "http_sent"]
     reconnects = [row for row in events if row["kind"] == "connect_retry"]
     tools = [row for row in events if row["kind"] == "tool"]
     generation_rows = [row for row in events if row["kind"] == "generation"]
     require(len(generations) == len(generation_rows) and
-            all(row["id"] in generations for row in http + sent + reconnects), "unmatched provider timing")
+            all(row["id"] in generations or row["id"] in starts for row in http + sent + reconnects)
+            and all(row["id"] in starts and type(row["attempt"]) is int and row["attempt"] >= 2
+                    and type(row["delay_ms"]) is int and row["delay_ms"] >= 0 for row in retries),
+            "unmatched provider timing")
     require(all(math.isfinite(row["seconds"]) and row["seconds"] >= 0
                 for row in http + tools + generation_rows), "invalid timing duration")
     operations = {row["result"]["operation"]: session for session, rows in traces.items()
@@ -169,7 +187,14 @@ def trace_metrics(path, traces):
                                           [row for row in reconnects if row["id"] in ids]))
     result = {"provider_seconds": seconds(generation_rows), "tool_seconds": seconds(tools),
               "generation_errors": sum(row["error"] is not None for row in generation_rows),
+              "automatic_provider_retries": len(retries) if starts and generations.keys() <= starts else None,
               "by_role": by_role}
+    # An unfinished or untraced dispatch cannot support a complete overhead measurement.
+    if generation_rows and (not starts or starts == generations.keys()) and sum(
+            row.get("error") is None for row in generation_rows) == sum(
+            v["admitted_responses"] for v in by_role.values()) and len(tools) == sum(
+                row["kind"] == "outcome" and row["result"]["dispatched"] for rows in traces.values() for row in rows):
+        result["provider_or_tool_busy_seconds"] = busy_seconds(generation_rows + tools)
     if http:
         result.update(requests(http, sent, reconnects))
     return result
@@ -231,6 +256,38 @@ def calibrate(task, output, budget, end, digest, environment):
     return receipts
 
 
+def percentiles(samples):
+    values = sorted(value for value in samples if value is not None)
+    return {"samples": len(values), **{
+        f"p{p}": values[math.ceil(p * len(values) / 100) - 1] if values else None for p in (50, 95)}}
+
+
+def autonomous_summary(rows):
+    result = {}
+    for arm in sorted({row["arm"] for row in rows}):
+        all_runs = [row for row in rows if row["arm"] == arm]
+        runs = [row for row in all_runs if row.get("task_accepted") is True]
+        outcomes = Counter(row["user_outcome"] for row in runs)
+        result[arm] = {
+            "scheduled": len(all_runs), "accepted": len(runs),
+            "acceptance_unknown": sum(row.get("task_accepted") is None for row in all_runs),
+            "autonomous_pass_rate": outcomes["autonomous_pass"] / len(runs) if runs else None,
+            "outcomes": dict(outcomes),
+            "manual_continues": sum(row["manual_continues"] for row in runs),
+            "false_successes": sum(row.get("false_success") is True for row in runs),
+            "false_success_oracle_trials": sum(row.get("false_success") is not None for row in runs),
+            "repeated_effects": sum(row.get("repeated_effects") or 0 for row in runs),
+            "effect_oracle_trials": sum(row.get("repeated_effects") is not None for row in runs),
+            "pause_reasons": dict(sum((Counter(row["pause_reasons"]) for row in runs), Counter())),
+            "stop_reasons": dict(Counter(row["reason"] for row in runs if row.get("reason"))),
+            "automatic_provider_retries": percentiles(row.get("automatic_provider_retries") for row in runs),
+            "agent_wall_seconds": percentiles(row.get("agent_wall_seconds") for row in runs),
+            "local_overhead_seconds": percentiles(row.get("local_overhead_seconds") for row in runs),
+            "trial_wall_seconds": percentiles(row.get("wall_seconds") for row in runs),
+        }
+    return result
+
+
 def report(spec, rows, arms, tasks):
     left, right = spec["left"], spec["right"]
     by_id = {(row["task"], row["repeat"], row["arm"]): row for row in rows}
@@ -256,6 +313,9 @@ def report(spec, rows, arms, tasks):
         category = tasks[task]["category"]
         groups[category][outcome] += 1
         pair = {"task": task, "repeat": repeat, "outcome": outcome}
+        pair["user_outcomes"] = {arm: row.get("user_outcome") if row else None
+                                 for arm, row in ((left, a), (right, b))}
+        pair["raw_statuses"] = {arm: row["status"] if row else None for arm, row in ((left, a), (right, b))}
         plans = [row.get("plan_grade") if row else None for row in (a, b)]
         if "plan_requirements" in tasks[task] or any(grade is not None for grade in plans):
             plan_outcome = ({"pass pass": "both_pass", "pass fail": "left_only",
@@ -273,7 +333,7 @@ def report(spec, rows, arms, tasks):
         totals = {}
         for name in ("wall_seconds", "admitted_responses", "dispatched_tools", "reported_tokens",
                      "http_attempts", "http_sent", "http_retries", "http_errors", "connect_retries",
-                     "provider_seconds", "tool_seconds",
+                     "automatic_provider_retries", "provider_seconds", "tool_seconds",
                      "first_visible_plan_seconds", "plan_seconds", "verifier_seconds"):
             values = [row.get(name, row.get("usage", {}).get(name))
                       for row in runs]

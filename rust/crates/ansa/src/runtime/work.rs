@@ -119,11 +119,16 @@ pub(crate) struct PreviewUpdate {
 pub(crate) enum ProviderValue {
     Response(Arc<AdmittedResponse>),
     Compacted(Box<CompactedContext>),
+    ActiveContext {
+        window: usize,
+        summary: Option<Json>,
+    },
 }
 pub(crate) enum ToolJob {
     CheckFinal {
         identity: Identity,
         writers: crate::session::agent_writes::AgentWrites,
+        unread_helpers: std::collections::BTreeSet<String>,
         stop: Cancel,
     },
     Prepare {
@@ -146,7 +151,7 @@ pub(crate) enum ToolJob {
     },
 }
 pub(crate) enum ToolValue {
-    FinalChecked(Option<crate::tools::registry::Outcome>),
+    FinalChecked(Option<crate::tools::registry::Outcome>, Vec<Json>),
     Plan(Vec<Invocation>),
     InvalidArguments {
         response_id: String,
@@ -544,7 +549,38 @@ impl Workers {
                                         (provider_options.model_window)(&request)
                                     });
                                     let tokens = if let Some((tokens, window)) = estimate {
-                                        crate::context::require_response_room(tokens, window)?;
+                                        if crate::context::require_response_room(tokens, window)
+                                            .is_err()
+                                        {
+                                            if !matches!(job.task, ProviderTask::Generate)
+                                                || current.tools_response.is_none()
+                                            {
+                                                return Err("model_context_limit");
+                                            }
+                                            let summary = match (
+                                                provider_options.compact.as_ref(),
+                                                current.active_summary_source()?,
+                                            ) {
+                                                (Some(compact), Some((source, prefix))) => {
+                                                    let value = crate::benchmark_trace::generation(
+                                                        &job.state.session.0,
+                                                        "compact",
+                                                        || compact(&source, prefix, &job.stop),
+                                                    )?;
+                                                    if value.request().save()? != source.save()? {
+                                                        return Err("compaction_request_mismatch");
+                                                    }
+                                                    Some(value.native().clone())
+                                                }
+                                                _ => None,
+                                            };
+                                            current
+                                                .reduce_active_context(window, summary.as_ref())?;
+                                            return Ok(ProviderValue::ActiveContext {
+                                                window,
+                                                summary,
+                                            });
+                                        }
                                         tokens
                                     } else {
                                         crate::context::estimate_request_tokens(&request)
@@ -673,6 +709,10 @@ impl Workers {
         workers.tool = Some(sender);
         let channel = done.clone();
         let tool_gate = gate.clone();
+        let report = options
+            .delegate_scope
+            .as_ref()
+            .map(|scope| scope.report.clone());
         let inspect_writer = options
             .delegate_scope
             .as_ref()
@@ -683,8 +723,31 @@ impl Workers {
                 .spawn(move || {
                     while let Ok(job) = receiver.recv() {
                         let (identity, result) = match job {
-                            ToolJob::CheckFinal { identity, writers, stop } => {
-                                let result = guarded(|| Ok(ToolValue::FinalChecked(check_writers(&writers, inspect_writer.as_ref(), &stop))));
+                            ToolJob::CheckFinal { identity, writers, unread_helpers, stop } => {
+                                let result = guarded(|| {
+                                    let blocked = check_writers(&writers, inspect_writer.as_ref(), &stop);
+                                    let reports = if blocked.is_none() {
+                                        unread_helpers.iter().map(|id| {
+                                            stop.check()?;
+                                            let observation = report.as_ref()
+                                                .ok_or("delegate_inspection_unavailable")
+                                                .and_then(|read| read(id, &stop));
+                                            stop.check()?;
+                                            match observation {
+                                                Ok(value) => Ok(value),
+                                                Err("agent_still_running") => Err("agent_still_running"),
+                                                Err(diagnostic) => Json::parse(&serde_json::json!({
+                                                    "agent_id": id,
+                                                    "state": "unavailable",
+                                                    "active": false,
+                                                    "report": null,
+                                                    "diagnostic": diagnostic,
+                                                }).to_string()),
+                                            }
+                                        }).collect::<Result<Vec<_>>>()?
+                                    } else { Vec::new() };
+                                    Ok(ToolValue::FinalChecked(blocked, reports))
+                                });
                                 (identity, result)
                             }
                             ToolJob::Prepare {

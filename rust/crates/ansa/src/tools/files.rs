@@ -644,7 +644,7 @@ fn register_local_tools(
                 invoke: Some(Arc::new(move |invocation, stop| {
                     if name == "search_files" && invocation.revision != super::search::REVISION {
                         return legacy_search
-                            .search_version(&invocation.arguments, stop, false)
+                            .search_version(&invocation.arguments, stop, &invocation.revision)
                             .unwrap_or_else(error);
                     }
                     invoke(&invocation.arguments, stop)

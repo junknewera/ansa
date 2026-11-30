@@ -204,6 +204,16 @@ pub enum EventPayload {
     FollowupQueued {
         command: CommandId,
     },
+    ProviderRetry {
+        attempt: u32,
+        delay_ms: u64,
+    },
+    ProviderAttempt {
+        attempt: u32,
+    },
+    FollowupIncluded {
+        commands: Vec<CommandId>,
+    },
     FollowupDelivered {
         commands: Vec<CommandId>,
     },

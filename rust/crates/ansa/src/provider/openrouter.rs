@@ -185,7 +185,11 @@ impl OpenRouter {
             },
             stop,
         )?;
-        read_reply(reply)
+        let value = read_reply(reply)?;
+        if method == "POST" && url == API {
+            stop.request_event();
+        }
+        Ok(value)
     }
 
     pub(crate) fn require_strict(&self, request: &Request, stop: &Cancel) -> Result<()> {
@@ -314,7 +318,7 @@ impl OpenRouter {
             request.effort.as_deref(),
             check,
             request.has_image_input(),
-            stop,
+            &stop.without_request_observer(),
         )?;
         let tokens = request
             .estimated_tokens()

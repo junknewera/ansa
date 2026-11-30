@@ -147,6 +147,7 @@ struct Child {
     task: Step,
     runtime: Runtime,
     distinct_turns: bool,
+    guidance_sent: usize,
 }
 
 impl Child {
@@ -160,6 +161,58 @@ impl Child {
             .handle()
             .child_attempt(CommandId(command), TurnId(turn), self.task.assignment())
             .await
+    }
+
+    /// Stable command identities let a restored native turn deduplicate earlier guidance.
+    async fn deliver_guidance(
+        &mut self,
+        receipt: &ChildAttempt,
+        decisions: &[ChildResult],
+    ) -> Result<()> {
+        let ChildAttemptState::Durable {
+            request,
+            quiescent,
+            resume_required,
+            recovery_required: false,
+            ..
+        } = receipt.state()
+        else {
+            return Ok(());
+        };
+        if *quiescent && !resume_required {
+            return Ok(());
+        }
+        let handle = self.runtime.handle();
+        for (index, decision) in decisions.iter().enumerate().skip(self.guidance_sent) {
+            let decision = serde_json::to_string(decision).map_err(|_| "run_clarification")?;
+            let key = plus::phase_step_key(&self.task.id);
+            let command = RuntimeCommand {
+                schema_version: 1,
+                session: handle.session().clone(),
+                incarnation: handle.incarnation().clone(),
+                command: CommandId(format!("clarify-{key}-{index}")),
+                turn: receipt.turn().clone(),
+                payload: CommandPayload::Steer(crate::provider::contracts::Steer {
+                    target: request.clone(),
+                    text: format!(
+                        "Approved coordinator clarification for this assignment (existing scope): {decision}"
+                    ),
+                }),
+            };
+            // A verified paused assignment admits its guidance before an explicit
+            // resume. A live assignment must never be restarted by a late note.
+            let status = if *quiescent {
+                handle.post(command).await?
+            } else {
+                handle.steer_assignment(command).await?
+            };
+            match status {
+                PostStatus::Accepted | PostStatus::Duplicate => self.guidance_sent = index + 1,
+                PostStatus::QueueFull | PostStatus::StaleTarget => break,
+                _ => return Err("orchestration_clarification_delivery"),
+            }
+        }
+        Ok(())
     }
 
     async fn park(&mut self) -> Result<()> {
@@ -622,6 +675,37 @@ fn lock_writer_workspace(factory: &Factory, stop: &Cancel) -> Result<(PathBuf, F
     Ok((root, lease))
 }
 
+fn coordinate_pending(
+    factory: &Factory,
+    run: &mut Run,
+    prompt: &str,
+    source: &Request,
+    stop: &Cancel,
+) -> Result<()> {
+    if run.pending_clarifications().is_empty() {
+        return Ok(());
+    }
+    let input = Json::parse(
+        &serde_json::json!({
+            "request": prompt,
+            "approved_plan": run.plan().encode()?,
+            "completed": run.plan().steps().iter()
+                .filter_map(|step| run.result(&step.id).map(|result| (&step.id, result)))
+                .collect::<BTreeMap<_, _>>(),
+            "prior_decisions": run.decisions(),
+            "clarifications": run.pending_clarifications(),
+        })
+        .to_string(),
+    )?;
+    let decision = factory.coordinate_clarification(source, &input, stop)?;
+    let approved = decision.status == ChildStatus::Completed;
+    run.record_decision(decision)?;
+    if !approved {
+        return Err("orchestration_scope_confirmation");
+    }
+    Ok(())
+}
+
 async fn schedule(
     factory: &Factory,
     mut run: Run,
@@ -646,9 +730,11 @@ async fn schedule(
             stop.check()?;
             let mut paused = 0;
             let mut paused_reason = None;
-            let previously_active = active.len();
             for index in (0..active.len()).rev() {
                 let receipt = active[index].receipt().await?;
+                active[index]
+                    .deliver_guidance(&receipt, run.decisions())
+                    .await?;
                 let id = &active[index].task.id;
                 let observation = details.entry(id.clone()).or_default();
                 if let Some(action) = latest_action(&receipt) {
@@ -664,9 +750,14 @@ async fn schedule(
                     }
                 );
                 run.observe(id, &receipt)?;
-                if matches!(receipt.state(), ChildAttemptState::Durable {
-                    quiescent: true, recovery_required: true, ..
-                }) {
+                if matches!(
+                    receipt.state(),
+                    ChildAttemptState::Durable {
+                        quiescent: true,
+                        recovery_required: true,
+                        ..
+                    }
+                ) {
                     return Err("orchestration_effect_unknown");
                 }
                 if !run.active().any(|active_id| active_id == id) {
@@ -693,32 +784,16 @@ async fn schedule(
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 continue;
             }
-            if run.decisions().last().is_some_and(|note| note.status != ChildStatus::Completed) {
+            if run
+                .decisions()
+                .last()
+                .is_some_and(|note| note.status != ChildStatus::Completed)
+            {
                 return Err("orchestration_scope_confirmation");
             }
             if !run.pending_clarifications().is_empty() {
-                if !active.is_empty() && previously_active == active.len() {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    continue;
-                }
-                {
-                    let input = Json::parse(&serde_json::json!({
-                        "request": prompt,
-                        "approved_plan": run.plan().encode()?,
-                        "completed": run.plan().steps().iter()
-                            .filter_map(|step| run.result(&step.id).map(|result| (&step.id, result)))
-                            .collect::<BTreeMap<_, _>>(),
-                        "prior_decisions": run.decisions(),
-                        "clarifications": run.pending_clarifications(),
-                    }).to_string())?;
-                    let decision = factory.coordinate_clarification(&source, &input, stop)?;
-                    let approved = decision.status == ChildStatus::Completed;
-                    run.record_decision(decision)?;
-                    if !approved {
-                        return Err("orchestration_scope_confirmation");
-                    }
-                    publish_progress(&progress, &run, &source, &details, false);
-                }
+                coordinate_pending(factory, &mut run, &prompt, &source, stop)?;
+                publish_progress(&progress, &run, &source, &details, false);
             }
             let slots = factory.orchestration_slots().saturating_sub(active.len());
             let ready: Vec<_> = run.ready()?.into_iter().take(slots).cloned().collect();
@@ -792,6 +867,10 @@ async fn stop_children(run: &mut Run, children: &mut [Child]) -> Result<()> {
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+pub(super) fn report_excerpts(result: &ChildResult) -> Vec<&str> {
+    plus::findings_excerpts(result, 140)
 }
 
 fn dependency_evidence(run: &Run, task: &Step) -> Result<Option<Json>> {
@@ -911,8 +990,11 @@ fn run_command_checks(
     stop: &Cancel,
 ) -> Result<(Vec<String>, Vec<super::carbon::OutputView>)> {
     let checks = run.plan().command_checks();
+    let whitespace = worktree.whitespace_finding(candidate, stop)?;
+    let clean_diff = whitespace.is_none();
+    let mut failures: Vec<_> = whitespace.into_iter().collect();
     if checks.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((failures, Vec::new()));
     }
     let storage = worktree.path().parent().ok_or("worktree_storage")?;
     let runner = ProcessRunner::new(
@@ -924,12 +1006,13 @@ fn run_command_checks(
         .context()
         .and_then(|context| context.check_timeout_ms)
         .unwrap_or_else(|| factory.settings.process_timeout_ms.clamp(1, 300_000));
-    let mut failures = Vec::new();
     let mut passed = Vec::new();
     for (index, check) in checks.iter().enumerate() {
         stop.check()?;
         if let Some(view) = candidate_diff_check(&check.argv) {
-            passed.push(view);
+            if clean_diff {
+                passed.push(view);
+            }
             continue;
         }
         let invocation = check_invocation(run, candidate, attempt, index, &check.argv)?;
@@ -984,8 +1067,8 @@ fn run_command_checks(
     Ok((failures, passed))
 }
 
-// The candidate is constructed or reopened only after checking its actual
-// Git diff against the baseline. Verification snapshots contain no Git metadata.
+// The host checks the frozen diff once against the private Git baseline.
+// The command verification directory itself has no Git metadata.
 fn candidate_diff_check(argv: &[String]) -> Option<super::carbon::OutputView> {
     (argv == ["git", "diff", "--check"]).then(|| super::carbon::OutputView {
         title: "git diff --check".into(),
@@ -1194,6 +1277,7 @@ async fn start_child(
         task,
         runtime: created.runtime,
         distinct_turns: false,
+        guidance_sent: run.decisions().len(),
     };
     let proof = child.receipt().await?;
     run.bind(&child.task.id, &proof)?;
@@ -1420,8 +1504,7 @@ fn recent_plan_links_in(root: &Path, parent: &str, stop: &Cancel) -> Result<Plan
             clarification = Some((modified, identity.clone()));
         }
         let pending_manual = manual.is_some() && release.is_none();
-        if (run.pending_clarifications().is_empty() || run.active_plus_task().is_some())
-            && (pending_manual || run.stopped_report().is_some() || continuable(&run))
+        if (pending_manual || run.stopped_report().is_some() || continuable(&run))
             && continuation
                 .as_ref()
                 .is_none_or(|(old, _, _)| *old < modified)
@@ -1518,7 +1601,7 @@ fn recent_plan_links_scans_the_entire_inventory() {
             .unwrap();
         (identity, directory)
     };
-    let (latest, _) = create("latest", 10, false);
+    create("latest", 10, false);
     create("older", 5, false);
     let (clarification, _) = create("clarification", 12, true);
     let (_, admitted) = create("admitted", 14, false);
@@ -1530,7 +1613,7 @@ fn recent_plan_links_scans_the_entire_inventory() {
     let links = recent_plan_links_in(&root.0, "parent", &stop).unwrap();
     assert_eq!(
         links.continuation,
-        Some((latest, "Inspect the workspace".into()))
+        Some((clarification.clone(), "Inspect the workspace".into()))
     );
     assert_eq!(links.clarification, Some(clarification));
     stop.cancel();
@@ -1620,6 +1703,9 @@ fn archived_candidate(
         super::publish::released_candidate(storage, &worktree)?
     };
     let candidate = worktree.inspect_candidate(&commit, &scope, stop)?;
+    if worktree.whitespace_finding(&candidate, stop)?.is_some() {
+        return Err("candidate_diff_check");
+    }
     let directory = fs::private_directory(storage).map_err(|_| "orchestration_storage")?;
     let attempt = (0..=2)
         .rev()
@@ -1793,9 +1879,6 @@ async fn resume_owned(
             stopped: false,
         });
     }
-    if !run.pending_clarifications().is_empty() && run.active_plus_task().is_none() {
-        return Err("orchestration_clarification_needs_review");
-    }
     if !continuable(&run) {
         return Err("orchestration_continuation_unavailable");
     }
@@ -1850,6 +1933,7 @@ async fn restore_active(factory: &Factory, run: &mut Run, stop: &Cancel) -> Resu
                 .restore_orchestration_child(&session, store, false, stop)?
                 .runtime,
             distinct_turns: false,
+            guidance_sent: run.seeded_decisions(&step)?,
         };
         child.runtime.ready().await?;
         receipts.push((step, child.receipt().await?));
@@ -1865,10 +1949,17 @@ async fn restore_active(factory: &Factory, run: &mut Run, stop: &Cancel) -> Resu
     let mut pending = children.into_iter().zip(receipts);
     let startup = async {
         run.check_continuation(now()?)?;
+        if !run.pending_clarifications().is_empty() {
+            let context = run.context().ok_or("orchestration_context")?;
+            let prompt = context.prompt.clone();
+            let source = Request::load(&Json::parse(&context.configuration)?)?;
+            coordinate_pending(factory, run, &prompt, &source, stop)?;
+        }
         for (mut child, (_, proof)) in pending.by_ref() {
             if run.active().any(|id| id == child.task.id) {
                 active.push(child);
-                let child = active.last().ok_or("run_child_missing")?;
+                let child = active.last_mut().ok_or("run_child_missing")?;
+                child.deliver_guidance(&proof, run.decisions()).await?;
                 let status = match proof.state() {
                     ChildAttemptState::Missing => {
                         run.dispatch(

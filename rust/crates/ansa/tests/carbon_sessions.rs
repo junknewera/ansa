@@ -654,3 +654,115 @@ async fn fork_does_not_silently_rebind_workspace_or_initial_instructions() {
     ));
     main.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn changed_instructions_open_read_only_and_fork_under_the_new_epoch() {
+    let fixture = Fixture::new();
+    let factory = fixture.factory();
+    let instructions = factory.settings.cwd.join("AGENTS.md");
+    fs::write(&instructions, "ARCHIVED_INSTRUCTION\n").unwrap();
+    let mut source = factory.create(Kind::Main, None).unwrap();
+    source.runtime.ready().await.unwrap();
+    complete(&source.runtime, "old_turn", "retain these settled results").await;
+    let previous = context(&source.runtime, "old_context")
+        .await
+        .request()
+        .unwrap();
+    let id = source.selected.id.clone();
+    source.runtime.shutdown().await.unwrap();
+    let part = source
+        .selected
+        .directory
+        .join("part-00000000000000000000.log");
+    let original = fs::read(&part).unwrap();
+    fs::write(instructions, "CURRENT_INSTRUCTION\n").unwrap();
+    let mut archive = factory.resume(&id).unwrap();
+    archive.runtime.ready().await.unwrap();
+    assert_eq!(
+        archive
+            .runtime
+            .post(command(
+                &archive.runtime,
+                "blocked",
+                CommandPayload::Submit(Submit {
+                    text: "should stay read only".into(),
+                    mode: AgentMode::Basic,
+                })
+            ))
+            .await,
+        Err("instructions_changed")
+    );
+    let seed = context(&archive.runtime, "archive_context").await;
+    assert_eq!(seed.request().unwrap(), previous);
+    assert!(matches!(
+        factory.create(Kind::Btw, Some(seed.clone())),
+        Err("instructions_changed")
+    ));
+    let mut fork = factory.create(Kind::Fork, Some(seed)).unwrap();
+    fork.runtime.ready().await.unwrap();
+    let actual = context(&fork.runtime, "fork_context")
+        .await
+        .request()
+        .unwrap();
+    assert_ne!(actual.epoch.id, previous.epoch.id);
+    assert!(previous.epoch.instructions.contains("ARCHIVED_INSTRUCTION"));
+    assert!(actual.epoch.instructions.contains("CURRENT_INSTRUCTION"));
+    assert!(!actual.epoch.instructions.contains("ARCHIVED_INSTRUCTION"));
+    assert_eq!(actual.input, previous.input);
+    assert_eq!(fork.parent.as_deref(), Some(id.as_str()));
+    complete(
+        &fork.runtime,
+        "fork_turn",
+        "continue using the new instructions",
+    )
+    .await;
+    fork.runtime.shutdown().await.unwrap();
+    archive.runtime.shutdown().await.unwrap();
+    assert_eq!(fs::read(part).unwrap(), original);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exact_session_reopens_above_the_former_catalogue_limit() {
+    let fixture = Fixture::new();
+    let factory = fixture.factory();
+    let mut source = factory.create(Kind::Main, None).unwrap();
+    source.runtime.ready().await.unwrap();
+    complete(
+        &source.runtime,
+        "archive_turn",
+        "healthy older conversation",
+    )
+    .await;
+    let id = source.selected.id.clone();
+    let directory = source.selected.directory.parent().unwrap();
+    source.runtime.shutdown().await.unwrap();
+    for i in 0..4100 {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(directory.join(format!("unrelated_{i}")))
+            .unwrap();
+    }
+    let mut archive = factory.resume(&id).unwrap();
+    archive.runtime.ready().await.unwrap();
+    let context = context(&archive.runtime, "archive_context")
+        .await
+        .request()
+        .unwrap();
+    assert!(
+        context
+            .input
+            .iter()
+            .any(|item| item.dump().contains("healthy older conversation"))
+    );
+    archive.runtime.shutdown().await.unwrap();
+    assert_eq!(
+        factory
+            .settings
+            .catalog("offline")
+            .unwrap()
+            .latest()
+            .unwrap()
+            .id,
+        id
+    );
+}

@@ -274,6 +274,56 @@ def usage(traces):
     }
 
 
+def user_outcome(trial, traces):
+    """Accepted user attempts, independent of whether the model-quality pair was graded."""
+    parent = trial.get("parent_session")
+    if traces is None:
+        return {"task_accepted": None, "user_outcome": "evidence_unavailable"}
+    events = traces.get(parent, [])
+    if not any(event["kind"] == "accepted" for event in events):
+        return {"task_accepted": False, "user_outcome": "not_accepted"}
+    manual = sum(event["kind"] == "resume" and not event.get("automatic") for event in events)
+    pauses = Counter(event.get("diagnostic", "pause") for event in events if event["kind"] == "pause")
+    reason = trial.get("reason", "")
+    status = trial["status"]
+    oracle = trial.get("verifier_observations", {})
+    if oracle.get("false_success"):
+        outcome = "false_success"
+    elif oracle.get("repeated_effects"):
+        outcome = "repeated_effects"
+    elif status == "pass":
+        outcome = "assisted_pass" if manual else "autonomous_pass"
+    elif status == "fail":
+        outcome = "incorrect_result"
+    elif status == "unsupported":
+        outcome = "unsupported"
+    elif reason == "cancel":
+        outcome = "cancelled"
+    elif reason.startswith(("auth_", "http_", "provider_", "siwc_", "openrouter_", "response_")):
+        outcome = "provider_failure"
+    elif reason in pauses or status == "failed" or reason.startswith(("Plan stopped", "Orchestration paused")):
+        outcome = "harness_stopped"
+    else:
+        outcome = status
+    return {"task_accepted": True, "user_outcome": outcome, "manual_continues": manual,
+            "automatic_resumes": sum(event["kind"] == "resume" and event.get("automatic") is True for event in events),
+            "pause_reasons": dict(pauses), "false_success": oracle.get("false_success"),
+            "repeated_effects": oracle.get("repeated_effects")}
+
+
+def verifier_observations(path, exit_code):
+    if not path.exists():
+        return {}
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 4096, "invalid verifier observations")
+    observation = json.loads(path.read_bytes())
+    require(isinstance(observation, dict) and observation.keys() <= {"false_success", "repeated_effects"}
+            and ("false_success" not in observation or type(observation["false_success"]) is bool)
+            and ("repeated_effects" not in observation or type(observation["repeated_effects"]) is int
+                 and observation["repeated_effects"] >= 0), "invalid verifier observations")
+    require(not observation.get("false_success") or exit_code == 1, "false success requires a failing oracle")
+    return observation
+
+
 def copy_inputs(task, workspace):
     source = task["workspace"]
     workspace.mkdir(mode=0o700)
@@ -351,13 +401,16 @@ def run_trial(root, arm, task, budget, end, fixture_launch=None):
         if deadline <= time.monotonic():
             raise TrialStopped("not_run", "experiment time budget")
         agent_started = time.monotonic()
-        grading_workspace, answer = capture(arm["binary"], root, home, workspace, env, arm,
-                                             task["turns"], deadline, git, result["input_commit"],
-                                             fixture_args, attachments=task.get("attachments", ()),
-                                             clarification=task.get("clarification"), observations=result)
+        try:
+            grading_workspace, answer = capture(arm["binary"], root, home, workspace, env, arm,
+                                                 task["turns"], deadline, git, result["input_commit"],
+                                                 fixture_args, attachments=task.get("attachments", ()),
+                                                 clarification=task.get("clarification"), observations=result)
+        finally:
+            result["agent_wall_seconds"] = round(time.monotonic() - agent_started, 3)
+        result["capture_completed"] = True
         if "image_inputs" in answer:
             result["image_inputs"] = answer["image_inputs"]
-        result["agent_wall_seconds"] = round(time.monotonic() - agent_started, 3)
         result["candidate"] = answer["candidate"]
         write(root / "answer.json", answer)
         result["usage"] = usage(journals(home))
@@ -376,7 +429,11 @@ def run_trial(root, arm, task, budget, end, fixture_launch=None):
         verifier_started = time.monotonic()
         with (root / "verifier.log").open("wb") as log:
             argv = [str(task["verifier"]), str(grading_workspace), str(root / "answer.json")]
-            with subprocess.Popen(argv, cwd=grading_workspace, env=env, stdin=subprocess.DEVNULL,
+            # Give only the verifier the fresh path for task-specific effect/claim evidence.
+            receipts = Path(tempfile.mkdtemp(prefix="verifier-observations-", dir=root))
+            observed = receipts / "observations.json"
+            verifier_env = env | {"ANSA_VERIFIER_OBSERVATIONS": str(observed)}
+            with subprocess.Popen(argv, cwd=grading_workspace, env=verifier_env, stdin=subprocess.DEVNULL,
                                   stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as verifier:
                 try:
                     exit_code = verifier.wait(timeout=timeout)
@@ -388,6 +445,8 @@ def run_trial(root, arm, task, budget, end, fixture_launch=None):
                     if isinstance(error, KeyboardInterrupt):
                         raise
                     raise TrialStopped("infra_error", "verifier timed out") from error
+        if exit_code in (0, 1):
+            result["verifier_observations"] = verifier_observations(observed, exit_code)
         result["verifier_seconds"] = round(time.monotonic() - verifier_started, 3)
         if "plan_requirements" in task and arm["mode"] != "planner" and exit_code in (0, 1):
             changed = (git(grading_workspace, "diff", "--no-renames", "--name-only", "-z",
@@ -402,14 +461,19 @@ def run_trial(root, arm, task, budget, end, fixture_launch=None):
         result.update(status=error.status, reason=str(error))
     except (AssertionError, KeyError, OSError, subprocess.SubprocessError, ValueError) as error:
         result.update(status="infra_error", reason=str(error))
-    if "usage" not in result:
-        try:
-            result["usage"] = usage(journals(home))
-        except (AssertionError, KeyError, OSError, ValueError) as error:
-            result.update(status="infra_error", evidence_error=str(error))
+    traces = None
+    try:
+        traces = journals(home)
+        if "usage" not in result:
+            result["usage"] = usage(traces)
+    except (AssertionError, KeyError, OSError, ValueError) as error:
+        result.update(status="infra_error", evidence_error=str(error))
     if trace.stat().st_size:
         try:
-            result.update(comparison.trace_metrics(trace, journals(home)))
+            result.update(comparison.trace_metrics(trace, traces or {}))
+            busy = result.get("provider_or_tool_busy_seconds")
+            if result.get("capture_completed") and busy is not None and busy <= result["agent_wall_seconds"] + 0.001:
+                result["local_overhead_seconds"] = round(max(0, result["agent_wall_seconds"] - busy), 3)
         except (KeyError, OSError, ValueError) as error:
             result["timing_error"] = str(error)
             if result["status"] == "pass":
@@ -424,6 +488,7 @@ def run_trial(root, arm, task, budget, end, fixture_launch=None):
             result["plan_grade"] = {"status": "fail", "criteria": {"clarification": False}}
         elif "plan_failure" in result:
             result["plan_grade"] = {"status": "fail", "criteria": {"draft_admitted": False}}
+    result.update(user_outcome(result, traces))
     result["wall_seconds"] = round(time.monotonic() - started, 3)
     return result
 
@@ -548,6 +613,9 @@ def main(argv=None, fixture_launch=None):
             else:
                 archive.mkdir(mode=0o700)
                 result = {"status": "not_run", "reason": "experiment time budget"}
+            if "task_accepted" not in result:
+                result.update(task_accepted=False, user_outcome="not_accepted")
+            result.setdefault("automatic_provider_retries", None)
             trial = row | result | {"started_at": timestamp, "finished_at": utc()}
             write(archive / "trial.json", trial)
             trials.append(trial)
@@ -555,6 +623,7 @@ def main(argv=None, fixture_launch=None):
         counts, pairs = summarize(trials, arms)
         report = {"started_at": began, "finished_at": utc(), "summary": counts, "paired": pairs,
                   "trials": trials, "evidence_bytes": evidence_bytes(output)}
+        report["autonomous_completion"] = comparison.autonomous_summary(trials)
         if cpu_start is not None:
             cpu_finished, memory_peak = cgroup_sample()
             report["process_tree"] = {"cpu_seconds": (cpu_finished - cpu_start) / 1e6,

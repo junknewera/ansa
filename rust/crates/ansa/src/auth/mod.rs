@@ -11,7 +11,7 @@ use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ISSUER: &str = "https://auth.openai.com";
 pub const RESOURCE: &str = "https://api.openai.com/v1";
@@ -19,18 +19,94 @@ pub const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 pub type Result<T> = std::result::Result<T, &'static str>;
 
-/// Cancellation contains no runtime state and never reports rollback of an effect.
+/// Process-local observations. These timestamps have no meaning after restart.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct RequestTiming {
+    pub dispatched: Instant,
+    pub last_event: Option<Instant>,
+    pub sent: bool,
+    pub retry: Option<(u32, u64)>,
+    pub retry_started: Option<Instant>,
+}
+/// Cancellation and optional transport observations for one generation attempt.
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<CancelState>);
 #[derive(Default)]
 struct CancelState {
     cancelled: AtomicBool,
+    request: Option<tokio::sync::watch::Sender<Option<RequestTiming>>>,
     wake: Condvar,
     mutex: Mutex<()>,
     parent: Option<Cancel>,
     second_parent: Option<Cancel>,
 }
 impl Cancel {
+    pub(crate) fn observe_request(
+        &self,
+    ) -> (Self, tokio::sync::watch::Receiver<Option<RequestTiming>>) {
+        let (request, activity) = tokio::sync::watch::channel(None);
+        let stop = Self(Arc::new(CancelState {
+            parent: Some(self.clone()),
+            request: Some(request),
+            ..Default::default()
+        }));
+        (stop, activity)
+    }
+    pub fn request_dispatched(&self) {
+        if let Some(request) = &self.0.request {
+            let now = Instant::now();
+            request.send_modify(|state| {
+                let previous = *state;
+                *state = Some(RequestTiming {
+                    dispatched: now,
+                    last_event: None,
+                    sent: previous.is_some_and(|r| r.sent),
+                    retry: previous.and_then(|r| r.retry),
+                    retry_started: None,
+                });
+            });
+        }
+    }
+    pub fn request_retry(&self, attempt: u32, delay_ms: u64) {
+        crate::benchmark_trace::provider_retry(attempt, delay_ms);
+        if let Some(request) = &self.0.request {
+            let now = Instant::now();
+            request.send_modify(|state| {
+                let timing = state.get_or_insert(RequestTiming {
+                    dispatched: now,
+                    last_event: None,
+                    sent: false,
+                    retry: None,
+                    retry_started: None,
+                });
+                timing.retry = Some((attempt, delay_ms));
+                timing.retry_started = Some(now);
+            });
+        }
+    }
+    pub fn request_sent(&self) {
+        if let Some(request) = &self.0.request {
+            request.send_if_modified(|state| {
+                if let Some(timing) = state {
+                    timing.sent = true;
+                    return true;
+                }
+                false
+            });
+        }
+    }
+    pub fn request_event(&self) {
+        if let Some(request) = &self.0.request {
+            // Readers sample the current timestamp once per display tick. Provider events
+            // do not schedule snapshots or duplicate provider output.
+            request.send_if_modified(|state| {
+                if let Some(timing) = state {
+                    timing.last_event = Some(Instant::now());
+                }
+                false
+            });
+        }
+    }
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release);
         self.0.wake.notify_all();
@@ -40,15 +116,23 @@ impl Cancel {
             || self.0.parent.as_ref().is_some_and(Cancel::cancelled)
             || self.0.second_parent.as_ref().is_some_and(Cancel::cancelled)
     }
+    pub(crate) fn without_request_observer(&self) -> Self {
+        Self(Arc::new(CancelState {
+            parent: Some(self.clone()),
+            ..Default::default()
+        }))
+    }
     pub(crate) fn linked(parent: &Cancel) -> Self {
         Self(Arc::new(CancelState {
             parent: Some(parent.clone()),
+            request: parent.0.request.clone(),
             ..CancelState::default()
         }))
     }
     pub(crate) fn combined(first: &Cancel, second: &Cancel) -> Self {
         Self(Arc::new(CancelState {
             parent: Some(first.clone()),
+            request: first.0.request.clone().or_else(|| second.0.request.clone()),
             second_parent: Some(second.clone()),
             ..CancelState::default()
         }))

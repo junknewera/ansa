@@ -83,3 +83,13 @@ pub fn continue_owned(pid: u32) -> io::Result<()> {
     rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::CONT)?;
     Ok(())
 }
+
+/// Wait for a pipe producer while bounding the caller's cancellation latency.
+pub fn wait_readable(fd: &impl std::os::fd::AsFd, timeout: std::time::Duration) -> io::Result<()> {
+    let timeout = rustix::event::Timespec::try_from(timeout).map_err(io::Error::other)?;
+    let mut fds = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+    match rustix::event::poll(&mut fds, Some(&timeout)) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}

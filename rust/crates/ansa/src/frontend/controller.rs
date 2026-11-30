@@ -368,7 +368,7 @@ impl State {
                 .followups
                 .iter()
                 .filter(|message| {
-                    message.state == "delivered"
+                    matches!(message.state.as_str(), "included" | "delivered")
                         && Some(&message.target) == snapshot.request.as_ref()
                 })
                 .map(|message| &message.command),
@@ -862,8 +862,15 @@ impl State {
                 self.input_history.retry(None);
                 self.copy.retry(None);
             }
+            EventPayload::ProviderRetry { attempt, delay_ms } if io.raw.is_none() => io.status(
+                &format!("ansa: retrying provider, attempt {attempt} in {delay_ms} ms\n"),
+            ),
+            EventPayload::ProviderAttempt { attempt } if io.raw.is_none() => {
+                io.status(&format!("ansa: provider attempt {attempt}\n"))
+            }
             EventPayload::FollowupQueued { .. } => {}
-            EventPayload::FollowupDelivered { commands } => {
+            EventPayload::FollowupIncluded { commands }
+            | EventPayload::FollowupDelivered { commands } => {
                 self.delivery_event(event.request.as_ref(), commands);
             }
             EventPayload::AutocompactSelected { percent, .. } => {

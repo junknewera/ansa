@@ -6,12 +6,20 @@ use super::{
 use crate::{protocol::json::Json, provider::request::Descriptor};
 use std::sync::Arc;
 
+const RESOURCE_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer"}},"required":["name","path","offset"],"additionalProperties":false}"#;
 const LIST_SCHEMA: &str =
     r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#;
 const READ_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#;
 const PAGE_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"offset":{"type":"integer"}},"required":["name","offset"],"additionalProperties":false}"#;
 
 pub(crate) trait Catalog: Send + Sync {
+    fn has_resources(&self) -> bool;
+    fn read_resource(
+        &self,
+        name: &str,
+        path: &str,
+        offset: usize,
+    ) -> Result<serde_json::Value, &'static str>;
     fn list(&self) -> serde_json::Value;
     fn read(&self, name: &str) -> Result<serde_json::Value, &'static str>;
     fn read_page(&self, name: &str, offset: usize) -> Result<serde_json::Value, &'static str>;
@@ -37,7 +45,15 @@ pub(crate) fn register(
             "Continue reading a long pinned procedure using its next_offset, until next_offset is null.",
             PAGE_SCHEMA,
         ),
+        (
+            "read_skill_resource",
+            "Read a pinned skill resource by name and relative path, starting at byte offset 0. Follow next_offset for subsequent pages.",
+            RESOURCE_SCHEMA,
+        ),
     ] {
+        if name == "read_skill_resource" && profile.as_ref().is_some_and(|p| !p.has_resources()) {
+            continue;
+        }
         let profile = profile.clone();
         let definition = Definition {
             descriptor: Descriptor {
@@ -56,6 +72,12 @@ pub(crate) fn register(
                 };
                 match name {
                     "read_skill" => keys.len() == 1 && valid_name(),
+                    "read_skill_resource" => {
+                        keys.len() == 3
+                            && valid_name()
+                            && args.text_field("path").is_ok()
+                            && args.usize_field("offset").is_ok()
+                    }
                     "read_skill_page" => {
                         keys.len() == 2 && valid_name() && args.usize_field("offset").is_ok()
                     }
@@ -71,6 +93,13 @@ pub(crate) fn register(
                     "read_skill_page" => args
                         .text_field("name")
                         .and_then(|key| profile.read_page(key, args.usize_field("offset")?)),
+                    "read_skill_resource" => args.text_field("name").and_then(|key| {
+                        profile.read_resource(
+                            key,
+                            args.text_field("path")?,
+                            args.usize_field("offset")?,
+                        )
+                    }),
                     _ => Ok(profile.list()),
                 };
                 match result {

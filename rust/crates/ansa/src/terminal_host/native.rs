@@ -53,6 +53,26 @@ const VIEWPORT_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_READ: usize = 8192;
 
 #[derive(Serialize, Deserialize)]
+enum WorkerStartup {
+    Ready,
+    Procfs,
+    Isolation,
+    SignalSetup,
+    TaskLimit,
+}
+impl WorkerStartup {
+    fn diagnostic(self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::Procfs => Some("terminal_procfs_preflight_failed"),
+            Self::Isolation => Some("terminal_isolation_preflight_failed"),
+            Self::SignalSetup => Some("terminal_signal_setup_failed"),
+            Self::TaskLimit => Some("terminal_task_limit_setup_failed"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Open {
@@ -289,6 +309,7 @@ impl Drop for Worker {
 /// Backend intended for a single serialized coordinator. Client loss closes
 /// this attached slice. Detached ownership requires a separate live host.
 pub struct NativeBackend {
+    startup_failure: Option<(Id, &'static str)>,
     pub(super) monitor: super::progress::Monitor,
     executable: PathBuf,
     workers: BTreeMap<Id, Worker>,
@@ -348,6 +369,7 @@ impl NativeBackend {
     pub fn new(executable: PathBuf, workspace_registry: PathBuf) -> Self {
         Self {
             executable,
+            startup_failure: None,
             workers: BTreeMap::new(),
             monitor: Default::default(),
             stop: Arc::new(Stop::default()),
@@ -355,6 +377,12 @@ impl NativeBackend {
             evidence: None,
             workspace_claim: None,
         }
+    }
+
+    pub(super) fn startup_failure(&self, operation: &Id) -> Option<&'static str> {
+        self.startup_failure
+            .as_ref()
+            .and_then(|(id, code)| (id == operation).then_some(*code))
     }
 
     pub(super) fn with_evidence(mut self, path: &Path) -> Self {
@@ -396,9 +424,22 @@ impl Backend for NativeBackend {
                     Err(_) => return Effect::Unknown,
                 };
             }
+            self.startup_failure = None;
             let Ok(mut worker) = Worker::start(&self.executable) else {
+                self.startup_failure =
+                    Some((intent.operation.clone(), "terminal_worker_start_failed"));
                 return Effect::NotStarted;
             };
+            // The worker may only open the shell after receiving Request::Open.
+            // EOF or a setup failure here therefore has a known outcome.
+            let failure = match wire::read::<WorkerStartup>(&mut worker.socket, 0) {
+                Ok(hello) => hello.diagnostic(),
+                Err(_) => Some("terminal_worker_handshake_failed"),
+            };
+            if let Some(code) = failure {
+                self.startup_failure = Some((intent.operation.clone(), code));
+                return Effect::NotStarted;
+            }
             if self
                 .stop
                 .register(&intent.terminal, &worker.socket)
@@ -635,13 +676,27 @@ pub fn private_entry(args: &[String]) -> Option<io::Result<()>> {
 }
 
 fn worker() -> io::Result<()> {
-    linux::reset_signals()?;
-    linux::preflight(Path::new("/proc"))?;
-    linux::limit_processes(MAX_UID_TASKS as u64)?;
     let mut socket = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     socket.peer_addr()?;
-    socket.set_nonblocking(true)?;
     socket.set_write_timeout(Some(WRITE_BUDGET))?;
+    let startup = if linux::reset_signals().is_err() {
+        WorkerStartup::SignalSetup
+    } else if linux::preflight(Path::new("/proc")).is_err() {
+        if linux::children(Path::new("/proc")).is_err() {
+            WorkerStartup::Procfs
+        } else {
+            WorkerStartup::Isolation
+        }
+    } else if linux::limit_processes(MAX_UID_TASKS as u64).is_err() {
+        WorkerStartup::TaskLimit
+    } else {
+        WorkerStartup::Ready
+    };
+    wire::write(&mut socket, 0, &startup)?;
+    if let Some(reason) = startup.diagnostic() {
+        return Err(io::Error::other(reason));
+    }
+    socket.set_nonblocking(true)?;
     let mut reader = wire::Reader::default();
     let deadline = Instant::now() + RPC_BUDGET;
     let (binding, launch, workspace) = loop {

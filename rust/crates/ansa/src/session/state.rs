@@ -116,6 +116,9 @@ impl PlanDraft {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForkContext {
+    // This capability is issued only by a read-only main/fork archive. It is
+    // not serialized or inherited by subsequent forks.
+    refresh_instructions: bool,
     completed_starts: Arc<Vec<usize>>,
     budget: Option<ContextBudget>,
     autocompact_percent: u8,
@@ -133,6 +136,13 @@ impl PartialEq for ForkSeed {
 }
 impl Eq for ForkSeed {}
 impl ForkSeed {
+    pub(crate) fn refresh_instructions(&self) -> bool {
+        self.context.refresh_instructions
+    }
+    pub(crate) fn use_current_instructions(&mut self) {
+        Arc::make_mut(&mut self.context).refresh_instructions = true;
+    }
+
     pub fn source_session(&self) -> &SessionId {
         &self.source_session
     }
@@ -141,6 +151,24 @@ impl ForkSeed {
     }
     pub fn request(&self) -> Result<Request> {
         Ok((*self.request).clone())
+    }
+    pub(crate) fn with_current_configuration(mut self, configuration: &Request) -> Result<Self> {
+        need(
+            self.context.refresh_instructions
+                && self.request.binding.account == configuration.binding.account
+                && self.request.binding.provider == configuration.binding.provider,
+            "session_provider_context",
+        )?;
+        self.request = Arc::new(
+            configuration
+                .clone()
+                .with_input(self.request.input.clone())?,
+        );
+        Arc::make_mut(&mut self.context).refresh_instructions = false;
+        let context = Arc::make_mut(&mut self.context);
+        context.budget = None;
+        context.draft_plan = None;
+        Ok(self)
     }
     pub(crate) fn draft_plan(&self) -> Option<&CompletedDraft> {
         self.context.draft_plan.as_ref()
@@ -265,7 +293,7 @@ pub struct SavedTurn {
     pub receipt: Receipt,
     pub operation_run: String,
     pub next: Request,
-    start_item: usize,
+    pub(super) start_item: usize,
     archived_images: bool,
     pub response: Option<Arc<AdmittedResponse>>,
     pub tools_response: Option<Arc<AdmittedResponse>>,
@@ -277,6 +305,7 @@ pub struct SavedTurn {
     final_agent_write: Option<Json>,
     withheld_operations: BTreeSet<String>,
     side_replies: BTreeMap<String, Arc<Vec<Json>>>,
+    pub(crate) unread_helpers: BTreeSet<String>,
     pub stage: String,
     pub diagnostic: String,
     pub paused: bool,
@@ -498,6 +527,33 @@ impl SavedTurn {
             })
     }
 
+    /// Older attached-terminal executors recorded a failed observation as
+    /// NotStarted. Its read-only operation is already complete. Resume can
+    /// retain its actual error and dispatch the remaining calls in the batch.
+    pub(crate) fn observed_terminal_error(&self) -> Option<&str> {
+        if !self.has_dispatched_rejection() || self.intent.is_some() {
+            return None;
+        }
+        let (last, prefix) = self.results.split_last()?;
+        let response = self.tools_response.as_ref()?;
+        let call = response.calls().get(prefix.len())?;
+        let attached = response
+            .request()
+            .tools
+            .descriptors
+            .iter()
+            .any(|tool| tool.name == call.name && tool.revision == "ansa_terminal_attached_v1");
+        (attached
+            && matches!(call.name.as_str(), "terminal_capture" | "terminal_read")
+            && call.call_id == last.result.call_id()
+            && last.result.execution() == Execution::Failed
+            && prefix
+                .iter()
+                .all(|r| r.dispatched && r.result.effects() == Effects::KnownResult)
+            && Json::parse(last.result.output()).is_ok_and(|v| v.text_field("error").is_ok()))
+        .then(|| last.result.operation_id())
+    }
+
     pub(crate) fn rejected_terminal_operation(&self) -> Option<&str> {
         if self.stage != "tools" || self.intent.is_some() {
             return None;
@@ -586,7 +642,7 @@ impl SavedTurn {
             && self.tools_response.as_ref().is_some_and(|r| {
                 r.calls()
                     .iter()
-                    .any(|call| call.name == crate::tools::delegation::NAME)
+                    .any(|call| matches!(call.name.as_str(), delegation::NAME | delegation::STATUS))
             })
     }
     pub(crate) fn renew_tool_budget_on_resume(&self) -> bool {
@@ -865,6 +921,7 @@ impl State {
             transcript: self.transcript.clone(),
             timeline: self.timeline.clone(),
             context: Arc::new(ForkContext {
+                refresh_instructions: false,
                 completed_starts: self.completed_starts.clone(),
                 budget,
                 autocompact_percent: self.autocompact_percent,
@@ -1080,7 +1137,9 @@ impl State {
                     instructions: format!(
                         "{}\nYou lead this task. Answer questions directly. If the user only asks for a plan, give the plan in chat. For implementation requests, explain your plan briefly when useful, then edit and test in this turn. Ask the user when a material choice is unresolved. Use delegate_task for independent work when useful. Its report is evidence for your next decision. Report blockers promptly.{}",
                         self.epoch.instructions,
-                        if matches!(delegate_revision, DelegationRevision::V3) {
+                        if matches!(delegate_revision, DelegationRevision::V4) {
+                            " Use start_agent for independent work. Read updates with agent_status and use steer_agent for in-scope clarifications. Collect the final report and use its evidence in your answer."
+                        } else if matches!(delegate_revision, DelegationRevision::V3) {
                             " Use start_agent for work that can run alongside your own. Read its updates with agent_status and use steer_agent for in-scope clarifications. Collect the final report before concluding; ending the turn stops unfinished helpers."
                         } else {
                             ""
@@ -1118,7 +1177,7 @@ impl State {
             turn.stage == "cancelled"
                 && self.followups.iter().any(|m| {
                     m.target == turn.receipt.request
-                        && matches!(m.state.as_str(), "delivered" | "side_closed")
+                        && matches!(m.state.as_str(), "included" | "delivered" | "side_closed")
                 })
         }) {
             let closed = self
@@ -1623,7 +1682,7 @@ impl State {
             }
             for message in &mut self.followups {
                 if matches!(message.state.as_str(), "queued" | "answered") {
-                    Arc::make_mut(message).state = "delivered".into();
+                    Arc::make_mut(message).state = "included".into();
                 }
             }
             current.side_replies.clear();
@@ -1827,6 +1886,7 @@ impl State {
                 final_agent_write: None,
                 withheld_operations: BTreeSet::new(),
                 side_replies: BTreeMap::new(),
+                unread_helpers: BTreeSet::new(),
                 stage: stage.into(),
                 diagnostic: String::new(),
                 paused: false,
@@ -1928,6 +1988,26 @@ impl State {
         } else {
             let current = self.turn.as_mut().ok_or("session_turn_identity")?;
             match kind {
+                "active_context_reduced" => {
+                    need(!current.paused, "session_context_boundary")?;
+                    let window = event.usize_field("context_window")?;
+                    need(window > 1, "session_context_window")?;
+                    let next =
+                        current.reduce_active_context(window, event.field("summary").ok())?;
+                    let response = current
+                        .tools_response
+                        .take()
+                        .ok_or("session_continuation")?;
+                    current.operation_offset += response.calls().len();
+                    current.previous_results.append(&mut current.results);
+                    current.response = None;
+                    current.rejected_response = None;
+                    current.next = next;
+                    if let Some(usage) = &mut self.context_usage {
+                        usage.budget.tokens = None;
+                    }
+                    self.compactions += 1;
+                }
                 "response" => {
                     need(current.stage == "generating", "session_response_stage")?;
                     let response = load_response(event.field("response")?)?;
@@ -1953,6 +2033,14 @@ impl State {
                         response.request().save()? == expected.save()?,
                         "session_response_request",
                     )?;
+                    // A committed response proves this generation reached the provider.
+                    // This reconstructs delivery for both legacy and current journals.
+                    for message in &mut self.followups {
+                        if message.state == "included" && message.target == current.receipt.request
+                        {
+                            Arc::make_mut(message).state = "delivered".into();
+                        }
+                    }
                     if current.receipt.draft.is_some() && current.receipt.mode == AgentMode::Plan {
                         need(
                             response.orchestration_plan()?.is_read_only(),
@@ -1986,6 +2074,33 @@ impl State {
                     }
                     current.next = response.request().clone();
                     current.response = Some(response);
+                }
+                "helper_reports" => {
+                    let reports = event.field("reports")?.elements()?;
+                    need(
+                        current.stage == "final"
+                            && current.receipt.mode.leads()
+                            && !reports.is_empty()
+                            && reports.len() == current.unread_helpers.len(),
+                        "session_helper_reports",
+                    )?;
+                    for (report, id) in reports.iter().zip(&current.unread_helpers) {
+                        need(
+                            report.text_field("agent_id")? == id,
+                            "session_helper_reports",
+                        )?;
+                    }
+                    let mut next = current.next.clone();
+                    next.input.push(Json::object(vec![
+                        ("role", Json::string("user")?),
+                        ("content", Json::string(&format!(
+                            "The following are host observations of your outstanding helpers. Use their reports as evidence and complete the original task. Inspect the workspace if a report is incomplete. Do not repeat finished writes.\n{}",
+                            event.field("reports")?.dump()))?),
+                    ])?);
+                    current.next = next.with_input_bounds()?;
+                    current.unread_helpers.clear();
+                    current.response = None;
+                    current.stage = "generating".into();
                 }
                 "tool_batch_rejected" => {
                     let next = current.rejected_batch_request(
@@ -2051,7 +2166,42 @@ impl State {
                                 || result.result.effects() == Effects::KnownResult),
                         "session_outcome_identity",
                     )?;
+                    // Historical journals bind writable helpers by invocation revision and
+                    // launch receipt, even without a lead-mode catalog on the parent.
                     self.agent_writes.record(intent, &result)?;
+                    if result.dispatched
+                        && result.result.execution() == Execution::Succeeded
+                        && current.receipt.mode.leads()
+                        && matches!(intent.name.as_str(), delegation::START | delegation::STATUS)
+                        && matches!(
+                            DelegationRevision::advertised(&current.next.tools),
+                            Ok(DelegationRevision::V3 | DelegationRevision::V4)
+                        )
+                    {
+                        match (intent.name.as_str(), intent.revision.as_str()) {
+                            (delegation::START, "ansa_start_agent_v1") => {
+                                let receipt = Json::parse(result.result.output())?;
+                                let id = receipt.text_field("agent_id")?;
+                                need(
+                                    valid_id(id) && receipt.text_field("status")? == "started",
+                                    "delegate_start_receipt",
+                                )?;
+                                current.unread_helpers.insert(id.to_owned());
+                            }
+                            (delegation::STATUS, "ansa_agent_status_v1") => {
+                                let receipt = Json::parse(result.result.output())?;
+                                if receipt.field("active").and_then(Json::boolean) == Ok(false)
+                                    && receipt.text_field("agent_id")?
+                                        == intent.arguments.text_field("agent_id")?
+                                {
+                                    current
+                                        .unread_helpers
+                                        .remove(receipt.text_field("agent_id")?);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     current.results.push(result);
                     current.intent = None;
                 }
@@ -2170,6 +2320,21 @@ impl State {
                     )?;
                     let code = event.text_field("diagnostic")?;
                     need(valid_id(code), "session_diagnostic")?;
+                    if event.has("sent_followups") {
+                        for id in event.field("sent_followups")?.elements()? {
+                            let id = id.text()?;
+                            let message = self
+                                .followups
+                                .iter_mut()
+                                .find(|m| {
+                                    m.command.0 == id
+                                        && m.target == current.receipt.request
+                                        && m.state == "included"
+                                })
+                                .ok_or("session_followup_context")?;
+                            Arc::make_mut(message).state = "delivered".into();
+                        }
+                    }
                     if event.has("agent_write") {
                         let value = event.field("agent_write")?;
                         need(
@@ -2206,6 +2371,27 @@ impl State {
                             && current.resumes.len() < 4096,
                         "session_resume",
                     )?;
+                    if event.has("observed_terminal_error") {
+                        let operation = event.text_field("observed_terminal_error")?;
+                        need(
+                            !event.has("automatic")
+                                && recovery.is_none()
+                                && terminal_recovery.is_none()
+                                && current.observed_terminal_error() == Some(operation),
+                            "session_terminal_observation",
+                        )?;
+                        let saved = current
+                            .results
+                            .last_mut()
+                            .ok_or("session_terminal_observation")?;
+                        saved.result = crate::provider::replay::ToolResult::new(
+                            operation.into(),
+                            saved.result.call_id().into(),
+                            saved.result.output().into(),
+                            Execution::Failed,
+                            Effects::KnownResult,
+                        );
+                    }
                     let automatic = event.has("automatic");
                     if automatic {
                         need(

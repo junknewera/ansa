@@ -38,6 +38,8 @@ pub fn generate(request: &Request, stop: &Cancel) -> Result<AdmittedResponse> {
     if stop.cancelled() {
         return Err("offline_cancelled");
     }
+    stop.request_dispatched();
+    stop.request_sent();
     #[cfg(feature = "frontend-test-adapter")]
     if let Some(items) = agent_control_fixture::items(request, stop)? {
         let id = sha256(request.save()?.dump().as_bytes());
@@ -141,6 +143,19 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
                 .flatten()
         })
         .unwrap_or_default();
+    #[cfg(feature = "frontend-test-adapter")]
+    if request
+        .epoch
+        .instructions
+        .contains("You coordinate an approved plan")
+        && user.contains("Clarify the first line after restart")
+    {
+        let hold = std::path::Path::new("hold-clarification-decision");
+        while hold.exists() {
+            stop.check()?;
+            stop.wait(std::time::Duration::from_millis(15));
+        }
+    }
     let id = sha256(request.save()?.dump().as_bytes());
     const BLOCKED: &str = "A person needs to be present.";
     if lead
@@ -181,7 +196,9 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
         };
         if matches!(
             crate::tools::delegation::Revision::advertised(&request.tools)?,
-            crate::tools::delegation::Revision::V2 | crate::tools::delegation::Revision::V3
+            crate::tools::delegation::Revision::V2
+                | crate::tools::delegation::Revision::V3
+                | crate::tools::delegation::Revision::V4
         ) {
             arguments["read_paths"] = serde_json::json!([]);
         }
@@ -205,7 +222,10 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
         stop.check()?;
     }
     if request.final_format() == Some(FinalFormat::ChildResult) || single {
-        let operation = if user.starts_with("Синтетическая правка отчёта")
+        let repair_whitespace = user.starts_with("Исправьте в согласованных путях")
+            && user.contains("git diff --check: report.txt:1: trailing whitespace.");
+        let operation = if repair_whitespace
+            || user.starts_with("Синтетическая правка отчёта")
             || user.contains("Direct fixture report edit")
             || (single && user == "ORCHESTRATION_COMMAND_FIXTURE")
         {
@@ -226,7 +246,12 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
             };
             let token = sha256(base.field("instructions")?.dump().as_bytes());
             let args = if name == "edit_file" {
-                serde_json::json!({"path": path, "old_text": "before fixture", "new_text": "after fixture", "instruction_token": token})
+                let old = if repair_whitespace {
+                    "after fixture "
+                } else {
+                    "before fixture"
+                };
+                serde_json::json!({"path": path, "old_text": old, "new_text": "after fixture", "instruction_token": token})
             } else {
                 serde_json::json!({"path": path, "offset": 0, "max_bytes": 8192, "instruction_token": token})
             };

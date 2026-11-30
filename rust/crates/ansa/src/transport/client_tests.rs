@@ -57,8 +57,20 @@ fn registry() -> (Arc<crate::tools::registry::Snapshot>, Arc<AtomicUsize>) {
         .unwrap();
     (registry.snapshot(), count)
 }
-fn h1_peer(listener: TcpListener, case: &str, body: &[u8]) {
-    let (mut socket, _) = listener.accept().unwrap();
+fn model_request(tools: &crate::tools::registry::Snapshot) -> ModelRequest {
+    ModelRequest::new(
+        app::binding(),
+        Epoch {
+            id: "test".into(),
+            instructions: "test".into(),
+            exact_state: Json::parse("{}").unwrap(),
+        },
+        tools.advertisement().clone(),
+        vec![],
+    )
+    .unwrap()
+}
+fn consume_request(socket: &mut std::net::TcpStream) {
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -87,6 +99,10 @@ fn h1_peer(listener: TcpListener, case: &str, body: &[u8]) {
         assert!(n > 0);
         bytes.extend_from_slice(&buffer[..n]);
     }
+}
+fn h1_peer(listener: TcpListener, case: &str, body: &[u8]) {
+    let (mut socket, _) = listener.accept().unwrap();
+    consume_request(&mut socket);
     let mime = match case {
         "missing" | "missing-stall" => "",
         "duplicate" => "Content-Type: text/event-stream\r\nContent-Type: text/event-stream\r\n",
@@ -196,17 +212,7 @@ fn exercise(case: &str, h2: bool, siwc: bool) -> (Result<()>, usize, usize) {
     .with_root_certificates(roots)
     .with_no_client_auth();
     let (tools, count) = registry();
-    let model = ModelRequest::new(
-        app::binding(),
-        Epoch {
-            id: "test".into(),
-            instructions: "test".into(),
-            exact_state: Json::parse("{}").unwrap(),
-        },
-        tools.advertisement().clone(),
-        vec![],
-    )
-    .unwrap();
+    let model = model_request(&tools);
     let value = model.json().unwrap();
     let mut request = responses_request(&value, &Secret::new("synthetic-only".into()));
     match case {
@@ -250,6 +256,8 @@ fn exercise(case: &str, h2: bool, siwc: bool) -> (Result<()>, usize, usize) {
                 StreamAdmission::Strict
             },
             mcp: None,
+            reuse: None,
+            idle: DEFAULT_IDLE,
         },
     )
     .and_then(|_| decoder.finish())
@@ -381,6 +389,8 @@ fn strict_headers_and_failed_eof_never_dispatch() {
                 local_only: true,
                 admission: StreamAdmission::SiwcResponses(&value),
                 mcp: None,
+                reuse: None,
+                idle: DEFAULT_IDLE,
             },
         );
         assert_eq!(result.err(), Some(expected));
@@ -437,4 +447,453 @@ fn strict_headers_and_failed_eof_never_dispatch() {
         assert_eq!(result, Ok(()));
         assert_eq!(executors, 1);
     }
+}
+
+fn loopback_generation(
+    uri: &Uri,
+    stop: &Cancel,
+    idle: Duration,
+    sink: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    loopback_request(
+        uri,
+        &Json::parse(r#"{"stream":true,"store":false}"#)?,
+        stop,
+        idle,
+        sink,
+    )
+}
+
+fn loopback_request(
+    uri: &Uri,
+    value: &Json,
+    stop: &Cancel,
+    idle: Duration,
+    mut sink: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let req = responses_request(value, &Secret::new("synthetic".into()));
+    let mut roots = rustls::RootCertStore::empty();
+    if uri.scheme_str() == Some("https") {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                std::fs::read(transport_fixtures().join("transport/tls/ca.der")).unwrap(),
+            ))
+            .unwrap();
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    perform_route(
+        &req,
+        stop,
+        Some(&mut sink),
+        uri.clone(),
+        tls,
+        None,
+        RoutePolicy {
+            local_only: true,
+            admission: StreamAdmission::SiwcResponses(value),
+            mcp: None,
+            reuse: Some(pool::key(&req, uri, 0, None)),
+            idle,
+        },
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn keepalives_and_partial_events_do_not_refresh_provider_progress() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}/v1/responses", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let sse = std::fs::read_to_string(protocol_fixture("round1.sse")).unwrap();
+    let (created, rest) = sse.split_once("\n\n").unwrap();
+    let (added, rest) = rest.split_once("\n\n").unwrap();
+    let parts = [
+        ": heartbeat\n\n",
+        created,
+        "\n\n",
+        ": keepalive\n\n",
+        added,
+        "\n\n",
+        rest,
+    ];
+    let ends: Vec<_> = parts
+        .iter()
+        .scan(0usize, |end, part| {
+            *end += part.len();
+            Some(*end)
+        })
+        .collect();
+    let (ack, received) = std::sync::mpsc::sync_channel(1);
+    let (stop, clock) = Cancel::default().observe_request();
+    thread::scope(|threads| {
+        threads.spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            consume_request(&mut socket);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                parts.iter().map(|p| p.len()).sum::<usize>()
+            )
+            .unwrap();
+            for part in parts {
+                socket.write_all(part.as_bytes()).unwrap();
+                received.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let mut stream = ResponseStream::new(model_request(&registry().0), Default::default())
+            .with_event_clock(&stop);
+        let mut bytes = 0;
+        let mut previous = None;
+        let mut phase = 0;
+        loopback_generation(&uri, &stop, Duration::from_secs(5), |data| {
+            assert_eq!(
+                clock.borrow().unwrap().last_event,
+                previous,
+                "raw HTTP data advanced the clock"
+            );
+            stream.feed(data)?;
+            bytes += data.len();
+            let current = clock.borrow().unwrap().last_event;
+            if bytes == ends[phase] {
+                match phase {
+                    0 | 1 => assert!(
+                        current.is_none(),
+                        "reported an event before the first SSE record"
+                    ),
+                    2 => assert!(current.is_some()),
+                    3 | 4 => assert_eq!(
+                        current, previous,
+                        "heartbeat or partial data reset event age"
+                    ),
+                    5 => assert!(current.unwrap() > previous.unwrap()),
+                    _ => {}
+                }
+                phase += 1;
+                ack.send(()).unwrap();
+            }
+            previous = current;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(phase, ends.len());
+        assert_eq!(stream.finish().unwrap().calls().len(), 1);
+    });
+}
+
+#[test]
+fn typed_rejection_retries_on_same_connection_without_feeding_error_to_model() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        for (status, mime, body) in [
+            (
+                "503 Unavailable",
+                "application/json",
+                r#"{"error":{"type":"overloaded_error"}}"#,
+            ),
+            ("200 OK", "text/event-stream", "answer"),
+            ("200 OK", "text/event-stream", "next"),
+        ] {
+            consume_request(&mut socket);
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut body = vec![];
+    for _ in 0..2 {
+        loopback_generation(&uri, &Cancel::default(), Duration::from_secs(2), |data| {
+            body.extend_from_slice(data);
+            Ok(())
+        })
+        .unwrap();
+    }
+    peer.join().unwrap();
+    assert_eq!(body, b"answernext");
+}
+
+#[test]
+fn slow_progress_extends_idle_deadline_but_silent_header_or_body_times_out() {
+    for case in ["progress", "headers", "body"] {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            consume_request(&mut socket);
+            if case != "headers" {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 7\r\n\r\n").unwrap();
+            }
+            if case == "progress" {
+                for _ in 0..7 {
+                    thread::sleep(Duration::from_millis(50));
+                    socket.write_all(b"x").unwrap();
+                }
+            } else {
+                thread::sleep(Duration::from_millis(350));
+            }
+        });
+        let mut received = vec![];
+        let outcome = loopback_generation(
+            &uri,
+            &Cancel::default(),
+            Duration::from_millis(200),
+            |data| {
+                received.extend_from_slice(data);
+                Ok(())
+            },
+        );
+        if case == "progress" {
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(received, b"xxxxxxx");
+        } else {
+            assert_eq!(outcome, Err("http_timeout"));
+            assert!(received.is_empty());
+        }
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn cancel_interrupts_provider_retry_after_without_a_second_post() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let stop = Cancel::default();
+    let peer_stop = stop.clone();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        consume_request(&mut socket);
+        let body = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
+        write!(socket, "HTTP/1.1 429 Slow down\r\nContent-Type: application/json\r\nRetry-After: 30\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        peer_stop.cancel();
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            socket.peek(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+    let elapsed = Instant::now();
+    assert_eq!(
+        loopback_generation(&uri, &stop, Duration::from_secs(2), |_| panic!(
+            "rejected body reached sink"
+        )),
+        Err("auth_cancelled")
+    );
+    assert!(elapsed.elapsed() < Duration::from_secs(3));
+    peer.join().unwrap();
+}
+
+#[test]
+fn idle_connection_key_partitions_trust_origin_bearer_and_proxy_credentials() {
+    let target: Uri = "https://api.openai.com/v1/responses".parse().unwrap();
+    let value = Json::parse("{}").unwrap();
+    let mut request = responses_request(&value, &Secret::new("account-one".into()));
+    let direct = pool::key(&request, &target, 1, None);
+    assert_ne!(direct, pool::key(&request, &target, 2, None));
+    let other: Uri = "https://other.example/v1/responses".parse().unwrap();
+    assert_ne!(direct, pool::key(&request, &other, 1, None));
+    request.bearer = Some(Secret::new("account-two".into()));
+    assert_ne!(direct, pool::key(&request, &target, 1, None));
+    for scheme in ["http", "socks5"] {
+        let proxied = |secret: &str| {
+            let env = BTreeMap::from([(
+                "https_proxy".to_owned(),
+                format!("{scheme}://user:{secret}@127.0.0.1:1234"),
+            )]);
+            let proxy = proxy_for(&target, &env).unwrap().unwrap();
+            pool::key(&request, &target, 1, Some(&proxy))
+        };
+        assert_ne!(proxied("one"), proxied("two"));
+        assert_ne!(proxied("one"), pool::key(&request, &target, 1, None));
+    }
+}
+
+#[test]
+fn two_generations_reuse_one_http2_tls_handshake() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: Uri = format!("https://localhost:{}/", server.local_addr().unwrap().port())
+        .parse()
+        .unwrap();
+    server.set_nonblocking(true).unwrap();
+    let peer = thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(server).unwrap();
+                // This server accepts exactly one TLS connection.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    frame_server::serve_body(
+                        listener,
+                        &transport_fixtures(),
+                        "h2-valid",
+                        Bytes::from_static(b"answer"),
+                    ),
+                )
+                .await;
+            });
+    });
+    let mut bytes = vec![];
+    for _ in 0..2 {
+        loopback_generation(&uri, &Cancel::default(), Duration::from_secs(2), |data| {
+            bytes.extend_from_slice(data);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(bytes, b"answeranswer");
+    let req = responses_request(
+        &Json::parse("{}").unwrap(),
+        &Secret::new("synthetic".into()),
+    );
+    drop(pool::checkout(Some(pool::key(&req, &uri, 0, None))));
+    peer.join().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retry_after_429_reports_attempt_on_the_same_jsonl_turn_and_runs_tool_once() {
+    use crate::runtime::{
+        AgentMode, CommandPayload, EventPayload, Limits, Options as RuntimeOptions, Runtime,
+        RuntimeCommand, Submit,
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: Uri = format!("http://{}/", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let limited = br#"{"error":{"code":429,"message":"Too many requests"}}"#.as_slice();
+        let tools = std::fs::read(protocol_fixture("round1.sse")).unwrap();
+        let success = std::fs::read(protocol_fixture("round2.sse")).unwrap();
+        let mut first = None;
+        for (round, (headers, body)) in [
+            (
+                "429 Slow down\r\nRetry-After: 1\r\nContent-Type: application/json",
+                limited,
+            ),
+            (
+                "200 OK\r\nContent-Type: text/event-stream",
+                tools.as_slice(),
+            ),
+            (
+                "200 OK\r\nContent-Type: text/event-stream",
+                success.as_slice(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            consume_request(&mut socket);
+            if round == 0 {
+                first = Some(Instant::now());
+            }
+            if round == 1 {
+                assert!(first.unwrap().elapsed() >= Duration::from_secs(1));
+            }
+            write!(
+                socket,
+                "HTTP/1.1 {headers}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(body).unwrap();
+        }
+    });
+    let (tools, executions) = registry();
+    let request = ModelRequest::new(
+        app::binding(),
+        Epoch {
+            id: "epoch".into(),
+            instructions: "Answer briefly.".into(),
+            exact_state: Json::parse("{}").unwrap(),
+        },
+        tools.advertisement().clone(),
+        vec![],
+    )
+    .unwrap();
+    let mut runtime = Runtime::new(
+        "probe".into(),
+        request,
+        tools,
+        Arc::new(move |request, stop, _| {
+            let mut stream =
+                ResponseStream::new_with_callbacks(request.clone(), Default::default(), None, None);
+            loopback_request(
+                &uri,
+                &request.json()?,
+                stop,
+                Duration::from_secs(2),
+                |data| stream.feed(data),
+            )?;
+            stream.finish()
+        }),
+        Limits::default(),
+        RuntimeOptions::default(),
+    )
+    .unwrap();
+    runtime.ready().await.unwrap();
+    runtime
+        .post(RuntimeCommand {
+            schema_version: 1,
+            session: "probe".into(),
+            turn: "turn".into(),
+            incarnation: runtime.handle().incarnation().clone(),
+            command: "submit".into(),
+            payload: CommandPayload::Submit(Submit {
+                text: "Complete this turn".into(),
+                mode: AgentMode::Basic,
+            }),
+        })
+        .await
+        .unwrap();
+    runtime.close_input();
+    let mut timeline = Vec::new();
+    let mut completed = false;
+    while let Some(event) = runtime.next_event().await {
+        let wire = crate::frontend::jsonl::encode(&event);
+        if matches!(
+            wire.text_field("type"),
+            Ok("provider_retry" | "provider_attempt")
+        ) {
+            assert_eq!(wire.text_field("turn"), Ok("turn"));
+            assert_eq!(wire.usize_field("attempt"), Ok(2));
+            timeline.push(wire.text_field("type").unwrap().to_owned());
+            if timeline.len() == 1 {
+                assert_eq!(wire.usize_field("delay_ms"), Ok(1000));
+            }
+        }
+        if let EventPayload::FrontendSnapshot(view) = event.payload {
+            assert_ne!(view.state, "paused");
+            completed |= view.state == "completed";
+        }
+    }
+    runtime.join().await.unwrap();
+    peer.join().unwrap();
+    assert!(completed);
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(timeline, ["provider_retry", "provider_attempt"]);
 }

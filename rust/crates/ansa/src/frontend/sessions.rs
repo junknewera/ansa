@@ -188,6 +188,32 @@ impl Factory {
         self.terminal_owners.lock().ok()?.get(id).cloned()
     }
 
+    pub(super) fn idle_terminals(&self, id: &str) -> bool {
+        self.terminal_owners.try_lock().is_ok_and(|owners| {
+            owners.get(id).is_none_or(|owner| {
+                owner.try_lock().is_ok_and(|host| {
+                    !host.quarantined()
+                        && host
+                            .terminals()
+                            .values()
+                            .all(|t| t.lifecycle == crate::terminal_host::Lifecycle::Closed)
+                })
+            })
+        })
+    }
+    pub(super) fn release_terminal(&self, id: &str) -> Result<()> {
+        let owner = self.terminal_owner(id);
+        if let Some(owner) = owner {
+            if !terminals::close(&owner) {
+                return Err("terminal_cleanup_unknown");
+            }
+            self.terminal_owners
+                .lock()
+                .map_err(|_| "terminal_owner_unavailable")?
+                .remove(id);
+        }
+        Ok(())
+    }
     pub(crate) fn has_terminal_owners(&self) -> bool {
         self.terminal_owners
             .lock()
@@ -375,6 +401,16 @@ impl Factory {
             .catalog(self.profile())?
             .summaries_with_catalog(stop, Some(&compiled))
     }
+    pub(super) fn conversation_page(
+        &self,
+        before: Option<&str>,
+        stop: &Cancel,
+    ) -> Result<(Vec<crate::session::catalog::SessionSummary>, Option<String>)> {
+        let compiled = crate::tools::files::summary_catalog(&self.settings)?;
+        self.settings
+            .catalog(self.profile())?
+            .conversation_page(before, 32, stop, &compiled)
+    }
     pub(crate) fn search(
         &self,
         query: &str,
@@ -418,6 +454,9 @@ impl Factory {
         crate::tools::artifacts::Store::new(&selected.directory)
     }
     pub fn create(&self, kind: Kind, seed: Option<ForkSeed>) -> Result<Created> {
+        if seed.as_ref().is_some_and(ForkSeed::refresh_instructions) && kind != Kind::Fork {
+            return Err("instructions_changed");
+        }
         if matches!(kind, Kind::Fork | Kind::Btw | Kind::Agent) && seed.is_none() {
             return Err("session_context_required");
         }
@@ -1152,11 +1191,7 @@ impl Factory {
     pub fn resume(&self, id: &str) -> Result<Created> {
         let catalog = self.settings.catalog(self.profile())?;
         let selected = catalog.explicit(id)?;
-        let metadata = catalog
-            .entries()?
-            .into_iter()
-            .find(|e| e.id == id)
-            .ok_or("unknown_session")?;
+        let metadata = catalog.entry(id)?.ok_or("unknown_session")?;
         let kind = match metadata.kind.as_str() {
             "btw" => Kind::Btw,
             "agent" => Kind::Agent,
@@ -1221,8 +1256,36 @@ impl Factory {
         // Explicitly selected history may carry another model, but cannot
         // silently restore old workspace permissions or instruction files.
         let current = agent_epoch(&self.settings)?;
-        if base_state(&configuration.epoch.exact_state)? != base_state(&current.exact_state)? {
-            return Err("session_configuration_mismatch");
+        let saved_base = base_state(&configuration.epoch.exact_state)?;
+        let current_base = base_state(&current.exact_state)?;
+        if saved_base != current_base {
+            if !matches!(kind, Kind::Main | Kind::Fork)
+                || saved_base.without("instructions")? != current_base.without("instructions")?
+            {
+                return Err("session_configuration_mismatch");
+            }
+            let runtime = Runtime::new(
+                selected.id.as_str().into(),
+                configuration,
+                crate::tools::files::summary_catalog(&self.settings)?,
+                Arc::new(|_, _, _| Err("archive_only")),
+                Limits::default(),
+                Options {
+                    directory: Some(selected.directory.clone()),
+                    existing_journal: Some(identity),
+                    inspect_only: true,
+                    instructions_archive: true,
+                    ..Options::default()
+                },
+            )?;
+            return Ok(Created {
+                selected,
+                kind,
+                parent: canonical_parent,
+                runtime,
+                skill_commands: vec![],
+                skill_notice: None,
+            });
         }
         self.build(selected, kind, canonical_parent, None, Some(configuration))
     }
@@ -1235,6 +1298,19 @@ impl Factory {
         restored: Option<Request>,
     ) -> Result<Created> {
         let initial_epoch = agent_epoch(&self.settings)?;
+        let refreshed = if seed.as_ref().is_some_and(ForkSeed::refresh_instructions) {
+            seed.take()
+        } else {
+            None
+        };
+        if let Some(seed) = &refreshed {
+            let saved = base_state(&seed.request()?.epoch.exact_state)?;
+            if saved.without("instructions")?
+                != base_state(&initial_epoch.exact_state)?.without("instructions")?
+            {
+                return Err("session_configuration_mismatch");
+            }
+        }
         let source_configuration = restored
             .clone()
             .or(seed.as_ref().map(ForkSeed::request).transpose()?);
@@ -1253,7 +1329,7 @@ impl Factory {
             )?
         };
         let wants_terminals = source_configuration.as_ref().map_or(
-            kind == Kind::Main && self.new_main_uses_terminal(),
+            (kind == Kind::Main || refreshed.is_some()) && self.new_main_uses_terminal(),
             |source| {
                 source
                     .tools
@@ -1343,6 +1419,10 @@ impl Factory {
         if base.is_none() && terminal.is_some() {
             terminals::add_agent_instructions(&mut epoch);
         }
+        if refreshed.is_some() {
+            epoch.id = crate::protocol::legacy_json_v1::sha256(epoch.exact_state.dump().as_bytes());
+        }
+        let migrated_request = refreshed.as_ref().map(ForkSeed::request).transpose()?;
         let mut bound = base
             .as_ref()
             .map(|r| r.binding.clone())
@@ -1366,8 +1446,13 @@ impl Factory {
         }
         bound.account = self.account.clone();
         if base.is_none() {
-            bound.requested_model = self.settings.model.clone();
-            bound.returned_model = self.settings.returned_model.clone();
+            if let Some(request) = &migrated_request {
+                bound.requested_model = request.binding.requested_model.clone();
+                bound.returned_model = request.binding.returned_model.clone();
+            } else {
+                bound.requested_model = self.settings.model.clone();
+                bound.returned_model = self.settings.returned_model.clone();
+            }
         }
         if kind == Kind::Console {
             // The native codec is shared, but these local adapter records are
@@ -1438,13 +1523,16 @@ impl Factory {
                 }
             });
         }
-        let effort = match &base {
+        let effort = match base.as_ref().or(migrated_request.as_ref()) {
             Some(request) => request.effort.clone(),
             None if kind == Kind::Main => self.initial_effort.clone(),
             None => None,
         };
         let configuration = Request::new(bound, epoch, tools.advertisement().clone(), vec![])?
             .with_effort(effort)?;
+        if let Some(seed) = refreshed {
+            options.fork_seed = Some(seed.with_current_configuration(&configuration)?);
+        }
         let runtime = Runtime::new(
             selected.id.as_str().into(),
             configuration,

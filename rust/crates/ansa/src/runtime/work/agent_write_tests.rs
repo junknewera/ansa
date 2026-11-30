@@ -89,6 +89,7 @@ fn replayed_child_write_needs_explicit_recovery_before_parent_dispatch() {
     for event in &events {
         parent.apply(event).unwrap()
     }
+    assert!(parent.turn.as_ref().unwrap().unread_helpers.is_empty());
     let observed: InspectWriter = Arc::new(|id, origin, _| {
         assert_eq!((id, origin), ("child", "run:op:1"));
         Ok((false, Some("child:op:7".into())))
@@ -200,6 +201,15 @@ fn replayed_child_write_needs_explicit_recovery_before_parent_dispatch() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn early_parent_final_waits_for_late_unknown_child_write_and_manual_resume() {
+    finish_with_unavailable_helper_report(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unavailable_read_only_helper_report_does_not_pause_the_lead() {
+    finish_with_unavailable_helper_report(false).await;
+}
+
+async fn finish_with_unavailable_helper_report(writable: bool) {
     use crate::tools::registry::Registry;
     use std::sync::atomic::{AtomicBool, Ordering};
     let directory = std::env::temp_dir().join(format!(
@@ -226,25 +236,35 @@ async fn early_parent_final_waits_for_late_unknown_child_write_and_manual_resume
         vec![],
     )
     .unwrap();
-    let generate: Generate = Arc::new(|req, _, _| {
+    let generate: Generate = Arc::new(move |req, _, _| {
         let recovered = req.input.iter().any(|x| {
             x.text_field("content")
                 .is_ok_and(|s| s.contains("child:op:7"))
+        });
+        let report_unavailable = req.input.iter().any(|x| {
+            x.text_field("content").is_ok_and(|s| {
+                s.contains(r#""agent_id":"child""#)
+                    && s.contains(r#""state":"unavailable""#)
+                    && s.contains(r#""diagnostic":"journal_directory_open""#)
+            })
         });
         let launched = req
             .input
             .iter()
             .any(|x| x.text_field("type") == Ok("function_call_output"));
         let item = if launched {
-            let text = if recovered {
-                "Inspected uncertain work"
+            let text = if report_unavailable && (!writable || recovered) {
+                "Inspected unavailable helper report"
             } else {
                 "Premature success"
             };
             serde_json::json!({"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]})
         } else {
+            let paths = if writable { vec!["file"] } else { vec![] };
+            let arguments =
+                serde_json::json!({"task":"Inspect the workspace", "paths":paths, "read_paths":[]});
             serde_json::json!({"type":"function_call","id":"launch","call_id":"launch","namespace":"omh","name":"start_agent",
-                "arguments":r#"{"task":"Edit the file","paths":["file"],"read_paths":[]}"#,"status":"completed"})
+                "arguments":arguments.to_string(),"status":"completed"})
         };
         native::load(&Json::object(vec![
             ("request", req.save()?),
@@ -259,22 +279,27 @@ async fn early_parent_final_waits_for_late_unknown_child_write_and_manual_resume
     let (live, active) = watch::channel(0);
     let opened = live.clone();
     let settled = Arc::new(AtomicBool::new(false));
-    let cancelled = settled.clone();
+    let finished = settled.clone();
     let options = Options {
         directory: Some(directory.clone()),
         delegate: Some(Arc::new(move |_, _, call, _| {
             assert_eq!(call.name, START);
             opened.send_replace(1);
+            let live = opened.clone();
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                finished.store(true, Ordering::Release);
+                live.send_replace(0);
+            });
             Outcome::succeeded(r#"{"status":"started","agent_id":"child"}"#.into())
         })),
         delegate_scope: Some(DelegateScope {
             active,
-            cancel: Arc::new(move || {
-                // The child writes its uncertain outcome while the owner's final drains it.
-                cancelled.store(true, Ordering::Release);
-                live.send_replace(0);
-            }),
+            cancel: Arc::new(|| panic!("the lead's final answer cancelled its helper")),
+            report: Arc::new(|_, _| Err("journal_directory_open")),
             inspect_writer: Arc::new(move |id, _, _| {
+                assert!(writable);
                 assert_eq!(id, "child");
                 assert!(settled.load(Ordering::Acquire));
                 Ok((false, Some("child:op:7".into())))
@@ -314,39 +339,43 @@ async fn early_parent_final_waits_for_late_unknown_child_write_and_manual_resume
             .unwrap(),
         PostStatus::Accepted
     );
-    let (request, operation) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            match handle.next_event().await.unwrap().payload {
-                EventPayload::Done => panic!("parent published an unchecked success"),
-                EventPayload::FrontendSnapshot(view)
-                    if view.diagnostic == "delegate_effect_unknown" =>
-                {
-                    break (view.request.unwrap(), view.recovery_operation.unwrap());
+    if writable {
+        let (request, operation) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match handle.next_event().await.unwrap().payload {
+                    EventPayload::Done => panic!("parent published an unchecked success"),
+                    EventPayload::FrontendSnapshot(view)
+                        if view.diagnostic == "delegate_effect_unknown" =>
+                    {
+                        break (view.request.unwrap(), view.recovery_operation.unwrap());
+                    }
+                    EventPayload::RuntimeError { diagnostic, .. } => {
+                        assert_eq!(diagnostic, "delegate_effect_unknown")
+                    }
+                    _ => {}
                 }
-                EventPayload::RuntimeError { diagnostic, .. } => {
-                    assert_eq!(diagnostic, "delegate_effect_unknown")
-                }
-                _ => {}
             }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        handle
-            .post(command(
-                "accept",
-                CommandPayload::ResumeUnknown(request, operation)
-            ))
-            .await
-            .unwrap(),
-        PostStatus::Accepted
-    );
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            handle
+                .post(command(
+                    "accept",
+                    CommandPayload::ResumeUnknown(request, operation)
+                ))
+                .await
+                .unwrap(),
+            PostStatus::Accepted
+        );
+    }
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut corrected = false;
         loop {
             match handle.next_event().await.unwrap().payload {
-                EventPayload::TextDelta { text } if text == "Inspected uncertain work" => {
+                EventPayload::TextDelta { text }
+                    if text == "Inspected unavailable helper report" =>
+                {
                     corrected = true
                 }
                 EventPayload::Done => {

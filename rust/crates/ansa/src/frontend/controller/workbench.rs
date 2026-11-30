@@ -109,6 +109,7 @@ struct Slot {
     admissions: Vec<(String, bool)>,
     closed: bool,
     closing: bool,
+    retiring: bool,
     ready: bool,
     ready_refresh: bool,
     ready_snapshot: Option<CommandId>,
@@ -164,6 +165,7 @@ impl Slot {
             admissions: Vec::new(),
             closed: false,
             closing: false,
+            retiring: false,
             ready: false,
             ready_refresh: true,
             ready_snapshot: None,
@@ -538,6 +540,10 @@ impl Slot {
             |operation| self.state.progress.tool_elapsed(operation, now),
         );
         if at_tail {
+            if view.diagnostic == "instructions_changed" {
+                entries.push(Entry { role:"activity".into(), text:"AGENTS.md changed · Read-only history · /fork to continue with current instructions".into(),
+                    action:None, edit:None, output:None, agent:None, status:None });
+            }
             entries.extend(
                 view.followups
                     .iter()
@@ -549,9 +555,28 @@ impl Slot {
                         agent: None,
                         status: None,
                         role: "queued_user".into(),
-                        text: message.text.clone(),
+                        text: format!("Queued · {}", message.text),
                     }),
             );
+            if let Some(message) = view.followups.iter().rev().find(|message| {
+                Some(&message.target) == view.request.as_ref()
+                    && matches!(message.state.as_str(), "included" | "delivered")
+            }) {
+                let label = if message.state == "included" {
+                    "Included in request"
+                } else {
+                    "Request sent"
+                };
+                entries.push(Entry {
+                    action: None,
+                    edit: None,
+                    output: None,
+                    agent: None,
+                    status: None,
+                    role: "activity".into(),
+                    text: format!("Clarification · {label}"),
+                });
+            }
             if let Some(preview) = &self.state.preview
                 && !preview.text.is_empty()
                 && preview.state != "committed"
@@ -822,12 +847,18 @@ enum ClarificationDraft {
     Popup(Vec<u8>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentMessageStage {
+    Queued,
+    Included,
+    Sent,
+}
 enum Job {
     AgentMessage {
         owner: String,
         agent: String,
         id: CommandId,
-        queued: bool,
+        stage: AgentMessageStage,
         result: Result<()>,
     },
     McpInfo {
@@ -917,6 +948,10 @@ enum Job {
         revision: u64,
         result: Result<Theme>,
     },
+    Retired {
+        id: String,
+        result: Result<()>,
+    },
     Created {
         source: String,
         prompt: Option<String>,
@@ -927,7 +962,7 @@ enum Job {
     Sessions {
         owner: String,
         token: u64,
-        result: Result<Vec<SessionSummary>>,
+        result: Result<(Vec<SessionSummary>, Option<String>)>,
         plans: orchestration::PlanLinks,
     },
     SessionSearch {
@@ -1016,6 +1051,7 @@ enum Menu {
     Loading(String),
     Sessions {
         entries: Vec<SessionSummary>,
+        next: Option<String>,
         selected: usize,
         resume_target: Option<RequestId>,
         continuation: Option<(RunId, String)>,
@@ -1208,6 +1244,8 @@ struct Workbench {
     slots: Vec<Slot>,
     current: usize,
     root_id: String,
+    retiring: BTreeMap<String, bool>,
+    opening_slots: usize,
     pumps: JoinSet<()>,
     events: mpsc::Receiver<(String, SessionEvent)>,
     sender: mpsc::Sender<(String, SessionEvent)>,
@@ -1343,6 +1381,8 @@ impl Workbench {
             slots: Vec::new(),
             current: 0,
             root_id: root_id.clone(),
+            retiring: BTreeMap::new(),
+            opening_slots: 0,
             pumps: JoinSet::new(),
             events,
             sender,
@@ -1527,6 +1567,10 @@ impl Workbench {
         }
     }
     fn switch(&mut self, index: usize) {
+        if let Some(reopen) = self.retiring.get_mut(&self.slots[index].id) {
+            *reopen = true;
+            return;
+        }
         self.disarm_exit();
         self.cancel_modal();
         self.cancel_editor_request();
@@ -1558,6 +1602,60 @@ impl Workbench {
         self.displayed = None;
         self.operational_frame = None;
     }
+    fn reserve_slot(&mut self, io: &Io) -> bool {
+        if self.slots.iter().filter(|slot| !slot.retiring).count()
+            + self.opening_slots
+            + self.pending_context.len()
+            < MAX_SESSIONS
+        {
+            return true;
+        }
+        let index = self.slots.iter().enumerate().position(|(index, slot)| {
+            index != self.current
+                && slot.id != self.root_id
+                && !slot.closing
+                && !slot.active()
+                && slot.state.editor.is_empty()
+                && slot.state.pending_draft.is_none()
+                && slot.state.mentioned_images.is_empty()
+                && slot.state.text_attachment.is_none()
+                && slot.pending_summary.is_none()
+                && slot.candidate_reviews.is_empty()
+                && !slot.agent_messages.iter().any(|m| m.pending)
+                && slot.state.snapshot.as_ref().is_some_and(|s| {
+                    s.durable
+                        && !s.storage_failed
+                        && s.recovery_operation.is_none()
+                        && matches!(s.state.as_str(), "idle" | "completed" | "cancelled")
+                })
+                && !self
+                    .slots
+                    .iter()
+                    .any(|child| child.parent.as_deref() == Some(&slot.id))
+                && !self.pending_context.values().any(|c| c.source == slot.id)
+                && self
+                    .orchestration_stop
+                    .as_ref()
+                    .is_none_or(|(owner, _)| owner != &slot.id)
+                && !self
+                    .live_delegates
+                    .borrow()
+                    .agents
+                    .values()
+                    .any(|agent| agent.parent == slot.id)
+                && self.factory.idle_terminals(&slot.id)
+        });
+        let Some(index) = index else {
+            self.report(io, "All open conversations are busy or have unsaved work");
+            return false;
+        };
+        let slot = &mut self.slots[index];
+        slot.retiring = true;
+        slot.closing = true;
+        self.retiring.insert(slot.id.clone(), false);
+        slot.handle.close_input();
+        true
+    }
     fn can_job(&mut self, io: &Io) -> bool {
         if self.jobs.len() + self.pending_context.len() >= MAX_JOBS {
             self.report(io, "Wait for the current window to open");
@@ -1584,10 +1682,6 @@ impl Workbench {
                 return true;
             }
         }
-        if self.slots.len() + self.jobs.len() + self.pending_context.len() >= MAX_SESSIONS {
-            self.report(io, "Open session limit reached (16)");
-            return false;
-        }
         if matches!(kind, Kind::Agent | Kind::Btw)
             && self
                 .slots
@@ -1608,6 +1702,9 @@ impl Workbench {
         if !self.can_job(io) {
             return false;
         }
+        if kind != Kind::Console && !self.reserve_slot(io) {
+            return false;
+        }
         if kind == Kind::Main {
             let slot = &self.slots[self.current];
             let source = slot.id.clone();
@@ -1624,6 +1721,7 @@ impl Workbench {
                 .filter(|_| slot.kind != Kind::Console)
                 .map(|view| view.autocompact_percent);
             let factory = self.factory.clone();
+            self.opening_slots += 1;
             self.jobs.spawn_blocking(move || Job::Created {
                 result: factory.create_main(generation, autocompact_percent),
                 source,
@@ -1647,8 +1745,12 @@ impl Workbench {
                 self.slots[index].pending_prompt = prompt;
                 return true;
             }
+            if !self.reserve_slot(io) {
+                return false;
+            }
             let source = self.slots[self.current].id.clone();
             let factory = self.factory.clone();
+            self.opening_slots += 1;
             self.jobs.spawn_blocking(move || Job::Created {
                 result: factory.create_console(&source),
                 source,
@@ -2368,6 +2470,9 @@ impl Workbench {
         });
     }
     fn open_sessions(&mut self, io: &Io) {
+        self.load_sessions_page(None, io);
+    }
+    fn load_sessions_page(&mut self, before: Option<String>, io: &Io) {
         if !self.can_job(io) {
             return;
         }
@@ -2382,7 +2487,7 @@ impl Workbench {
             plans: orchestration::recent_plan_links(&factory, &owner, &stop).unwrap_or_default(),
             owner,
             token,
-            result: factory.summaries(&stop),
+            result: factory.conversation_page(before.as_deref(), &stop),
         });
     }
     fn search_sessions(&mut self, query: &str, io: &Io) {
@@ -3341,7 +3446,7 @@ impl Workbench {
                         owner,
                         agent,
                         id,
-                        queued: true,
+                        stage: AgentMessageStage::Queued,
                         result,
                     }
                 });
@@ -3654,19 +3759,21 @@ impl Workbench {
         }
     }
     fn resume(&mut self, id: String, io: &Io) {
+        if let Some(reopen) = self.retiring.get_mut(&id) {
+            *reopen = true;
+            return;
+        }
+
         if let Some(index) = self.slots.iter().position(|slot| slot.id == id) {
             self.switch(index);
             return;
         }
-        if self.slots.len() + self.jobs.len() >= MAX_SESSIONS {
-            self.report(io, "Open session limit reached (16)");
-            return;
-        }
-        if !self.can_job(io) {
+        if !self.can_job(io) || !self.reserve_slot(io) {
             return;
         }
         let factory = self.factory.clone();
         let source = self.slots[self.current].id.clone();
+        self.opening_slots += 1;
         self.jobs.spawn_blocking(move || Job::Created {
             source,
             prompt: None,
@@ -3724,6 +3831,27 @@ impl Workbench {
             return;
         };
         let Some(event) = event else {
+            if self.slots[index].retiring {
+                let mut slot = self.slots.remove(index);
+                if self.current > index {
+                    self.current -= 1;
+                }
+                let factory = self.factory.clone();
+                self.jobs.spawn(async move {
+                    let result = slot.runtime.join().await;
+                    let id = slot.id;
+                    let closing = id.clone();
+                    let terminal =
+                        tokio::task::spawn_blocking(move || factory.release_terminal(&closing))
+                            .await
+                            .unwrap_or(Err("terminal_cleanup_unknown"));
+                    Job::Retired {
+                        id,
+                        result: result.and(terminal),
+                    }
+                });
+                return;
+            }
             self.draft_cancellations.remove(id);
             self.orchestration_summary.remove(id);
             self.orchestration_handoffs.remove(id);
@@ -3892,6 +4020,7 @@ impl Workbench {
         {
             let factory = self.factory.clone();
             let seed = seed.clone();
+            self.opening_slots += 1;
             self.jobs.spawn_blocking(move || Job::Created {
                 source: intent.source,
                 prompt: intent.prompt,
@@ -4065,6 +4194,9 @@ impl Workbench {
         }
     }
     fn job(&mut self, job: Job, io: &Io) {
+        if matches!(job, Job::Created { .. }) {
+            self.opening_slots -= 1;
+        }
         if let Job::Models { result, .. } = &job {
             self.models_refreshing = false;
             if let Ok(raw) = result
@@ -4150,11 +4282,19 @@ impl Workbench {
             self.modal_stop = None;
         }
         match job {
+            Job::Retired { id, result } => {
+                let reopen = self.retiring.remove(&id).unwrap_or(false);
+                if let Err(code) = result {
+                    self.report(io, &format!("Could not close conversation: {code}"));
+                } else if reopen && !self.input_closed && !self.terminating {
+                    self.resume(id, io);
+                }
+            }
             Job::AgentMessage {
                 owner,
                 agent,
                 id,
-                queued,
+                stage,
                 result,
             } => {
                 if let Some(notice) = self
@@ -4167,26 +4307,39 @@ impl Workbench {
                             .find(|notice| notice.id == id)
                     })
                 {
-                    notice.pending = queued && result.is_ok();
+                    notice.pending = stage != AgentMessageStage::Sent && result.is_ok();
                     notice.stage = match result {
-                        Ok(()) if queued => "Sent to".into(),
-                        Ok(()) => "Delivered to".into(),
-                        Err(code) if !queued && code != "agent_message_undelivered" => {
+                        Ok(()) if stage == AgentMessageStage::Queued => "Queued for".into(),
+                        Ok(()) if stage == AgentMessageStage::Included => {
+                            "Included in request to".into()
+                        }
+                        Ok(()) => "Request sent to".into(),
+                        Err(code)
+                            if stage != AgentMessageStage::Queued
+                                && code != "agent_message_undelivered" =>
+                        {
                             format!("Delivery unconfirmed ({code}) to")
                         }
                         Err(code) => format!("Undelivered ({code}) to"),
                     };
                 }
-                if queued && result.is_ok() {
+                if result.is_ok() && stage != AgentMessageStage::Sent {
+                    let next = if stage == AgentMessageStage::Queued {
+                        AgentMessageStage::Included
+                    } else {
+                        AgentMessageStage::Sent
+                    };
+                    let require_sent = next == AgentMessageStage::Sent;
                     let factory = self.factory.clone();
                     let stop = self.stop.clone();
                     self.jobs.spawn_blocking(move || {
-                        let result = factory.wait_agent_delivery(&owner, &agent, &id, &stop);
+                        let result =
+                            factory.wait_agent_delivery(&owner, &agent, &id, require_sent, &stop);
                         Job::AgentMessage {
                             owner,
                             agent,
                             id,
-                            queued: false,
+                            stage: next,
                             result,
                         }
                     });
@@ -4817,16 +4970,10 @@ impl Workbench {
                 Err(code) => self.report(io, &format!("Could not open session: {code}")),
             },
             Job::Sessions { result, plans, .. } => match result {
-                Ok(entries) => {
-                    self.summaries = entries.clone();
+                Ok((entries, next)) => {
                     self.menu = Some(Menu::Sessions {
-                        entries: entries
-                            .into_iter()
-                            .filter(|s| {
-                                matches!(s.entry.kind.as_str(), "main" | "fork")
-                                    && s.status != crate::session::catalog::SummaryStatus::Empty
-                            })
-                            .collect(),
+                        entries,
+                        next,
                         selected: 0,
                         resume_target: self.resume_target(),
                         continuation: plans.continuation,
@@ -5406,6 +5553,7 @@ impl Workbench {
             ) => {}
             Some(Menu::Sessions {
                 entries,
+                next,
                 selected,
                 resume_target,
                 continuation,
@@ -5413,6 +5561,7 @@ impl Workbench {
             }) => delta(
                 selected,
                 entries.len()
+                    + usize::from(next.is_some())
                     + usize::from(resume_target.is_some())
                     + usize::from(continuation.is_some())
                     + usize::from(clarification.is_some()),
@@ -5581,6 +5730,7 @@ impl Workbench {
                 Menu::DraftingPlan => self.menu = Some(Menu::DraftingPlan),
                 Menu::Sessions {
                     entries,
+                    next,
                     selected,
                     resume_target,
                     continuation,
@@ -5603,6 +5753,8 @@ impl Workbench {
                         entries.get(selected - native - orchestration - archived)
                     {
                         self.resume(entry.entry.id.clone(), io);
+                    } else if next.is_some() {
+                        self.load_sessions_page(next, io);
                     }
                 }
                 Menu::SessionSearch { matches, selected } => {
@@ -6166,6 +6318,7 @@ impl Workbench {
             Menu::DraftingPlan => return None,
             Menu::Sessions {
                 entries,
+                next,
                 selected,
                 resume_target,
                 continuation,
@@ -6173,6 +6326,7 @@ impl Workbench {
             } => Popup {
                 title: "Project sessions".into(),
                 subtitle: if entries.is_empty()
+                    && next.is_none()
                     && resume_target.is_none()
                     && continuation.is_none()
                     && clarification.is_none()
@@ -6209,6 +6363,10 @@ impl Workbench {
                                 .as_ref()
                                 .map_or(String::new(), |preview| format!(" · {preview}"))
                         ),
+                    }))
+                    .chain(next.iter().map(|_| Choice {
+                        label: "Older conversations".into(),
+                        detail: String::new(),
                     }))
                     .collect(),
                 selected: *selected,

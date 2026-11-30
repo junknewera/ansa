@@ -62,12 +62,16 @@ impl Default for Limits {
 pub(crate) type InspectWriter =
     Arc<dyn Fn(&str, &str, &Cancel) -> Result<(bool, Option<String>)> + Send + Sync>;
 
+pub(crate) type HelperReport =
+    Arc<dyn Fn(&str, &Cancel) -> Result<crate::protocol::json::Json> + Send + Sync>;
+
 /// Runtime-owned boundary for direct helpers that outlive their launch call.
 #[derive(Clone)]
 pub struct DelegateScope {
     pub(crate) active: tokio::sync::watch::Receiver<usize>,
     pub(crate) cancel: Arc<dyn Fn() + Send + Sync>,
     pub(crate) inspect_writer: InspectWriter,
+    pub(crate) report: HelperReport,
 }
 #[derive(Clone)]
 pub struct Options {
@@ -80,6 +84,7 @@ pub struct Options {
     /// Require the original initialized journal when resuming a child.
     pub existing_journal: Option<DirectoryIdentity>,
     pub inspect_only: bool,
+    pub instructions_archive: bool,
     pub compact: Option<Compact>,
     pub model_window: ModelWindow,
     pub journal: Option<Observer>,
@@ -101,6 +106,7 @@ impl Default for Options {
             directory: None,
             existing_journal: None,
             inspect_only: false,
+            instructions_archive: false,
             compact: None,
             model_window: Arc::new(|_| None),
             journal: None,
@@ -285,7 +291,9 @@ pub(crate) fn valid_configuration(
     options: &Options,
 ) -> Result<()> {
     if !crate::provider::contracts::valid_id(&session.0)
-        || config.tools != *tools.advertisement()
+        || options.instructions_archive
+            && (!options.inspect_only || config.final_format().is_some())
+        || !options.instructions_archive && config.tools != *tools.advertisement()
         || !config.input.is_empty()
         || limits.commands == 0
         || limits.commands > 256

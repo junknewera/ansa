@@ -16,6 +16,11 @@ pub fn notification_fifo(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Bytes already queued in a nonblocking output FIFO.
+pub fn pending_output(file: &File) -> io::Result<u64> {
+    Ok(rustix::io::ioctl_fionread(file)?)
+}
+
 fn make_private_fifo(path: &Path) -> io::Result<()> {
     rustix::fs::mkfifoat(
         rustix::fs::CWD,
