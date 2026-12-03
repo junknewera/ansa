@@ -990,8 +990,9 @@ pub(super) async fn schedule(
             let active: BTreeSet<_> = run.active_plus_tasks().collect();
             let tasks: Vec<_> = if active.is_empty() {
                 let read_batch = shared_coordinator && ready.first().is_some_and(|step| step.access == Access::Read);
+                let slots = if read_batch { factory.orchestration_slots().min(2) } else { 1 };
                 ready.into_iter().filter(|step| !read_batch || step.access == Access::Read)
-                    .take(if read_batch { factory.orchestration_slots() } else { 1 }).cloned().collect()
+                    .take(slots).cloned().collect()
             } else {
                 let mut tasks: Vec<_> = run.plan().steps().iter()
                     .filter(|step| active.contains(step.id.as_str())).cloned().collect();

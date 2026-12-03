@@ -73,6 +73,7 @@ fn brief(result: &ChildResult) -> serde_json::Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)] // The review uses the approved run and its existing execution context.
 pub(super) async fn review_candidate_plus(
     factory: &Factory,
     run: &Run,
