@@ -101,29 +101,16 @@ jobs:
             --case siwc-shell-colors \
             --case siwc-public-summary \
             --case siwc-public-progress \
-            --case siwc-orchestrate-plus \
-            --case siwc-orchestrate-plus-budget \
-            --case siwc-orchestrate-plus-budget-configured \
-            --case siwc-orchestrate-plus-plan-only \
-            --case siwc-orchestrate-plus-blocked \
-            --case siwc-orchestrate-plus-clarification \
-            --case siwc-orchestrate-plus-implement \
-            --case siwc-orchestrate-plus-blocked-rejected \
+            --case siwc-orchestrate-plus-workflow \
+            --case siwc-orchestrate-plus-workflow-restart \
             --output "${RUNNER_TEMP}/carbon-plus"
       - name: Exercise Carbon navigation and repeated resume
         run: |
           python3 -B tests/carbon_workspace_pty.py \
             --binary rust/target/debug/ansa \
             --case orchestration-direct \
-            --case mouse-history-send-child-escape \
             --case slash-completion-help \
             --case file-mentions \
-            --case session-agent-titles-restart \
             --case archive-paging-and-slots \
-            --case active-plan-clarification \
-            --case pending-plan-clarification-restart \
-            --case orchestration-candidate \
-            --case orchestration-whitespace-repair \
-            --case orchestration-review-resume \
-            --case orchestration-review-resume-multiple \
+            --case solo-plan-then-work \
             --output "${RUNNER_TEMP}/carbon-agent-navigation"

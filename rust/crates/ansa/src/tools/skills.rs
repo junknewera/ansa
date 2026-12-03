@@ -3,7 +3,10 @@ use super::{
     files::error,
     registry::{Definition, Outcome, Policy, Registry},
 };
-use crate::{protocol::json::Json, provider::request::Descriptor};
+use crate::{
+    protocol::json::Json,
+    provider::request::{Advertisement, Descriptor},
+};
 use std::sync::Arc;
 
 const RESOURCE_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer"}},"required":["name","path","offset"],"additionalProperties":false}"#;
@@ -23,6 +26,22 @@ pub(crate) trait Catalog: Send + Sync {
     fn list(&self) -> serde_json::Value;
     fn read(&self, name: &str) -> Result<serde_json::Value, &'static str>;
     fn read_page(&self, name: &str, offset: usize) -> Result<serde_json::Value, &'static str>;
+}
+
+pub(crate) fn planning_advertisement(
+    available: &Advertisement,
+) -> Result<Advertisement, &'static str> {
+    let mut registry = Registry::new();
+    register(&mut registry, None)?;
+    let skills = registry.snapshot();
+    let names = skills
+        .advertisement()
+        .descriptors
+        .iter()
+        .filter(|tool| available.descriptors.contains(tool))
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    Ok(skills.named_tools(&names).advertisement().clone())
 }
 
 pub(crate) fn register(

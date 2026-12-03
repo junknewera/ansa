@@ -288,7 +288,7 @@ impl State {
                 | CommandPayload::SubmitImages(_, _)
                 | CommandPayload::SubmitWithRoles(..)
                 | CommandPayload::Handoff(_)
-                | CommandPayload::DraftPlan(_, _)
+                | CommandPayload::DraftPlan(_, _, _)
         );
         let submit = matches!(
             command.payload,
@@ -296,7 +296,7 @@ impl State {
                 | CommandPayload::SubmitImages(_, _)
                 | CommandPayload::SubmitWithRoles(..)
                 | CommandPayload::Handoff(_)
-                | CommandPayload::DraftPlan(_, _)
+                | CommandPayload::DraftPlan(_, _, _)
                 | CommandPayload::Steer(_)
         );
         if new_turn {

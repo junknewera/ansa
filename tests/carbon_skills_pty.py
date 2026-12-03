@@ -1,6 +1,7 @@
 """Targeted Carbon acceptance for a pinned slash skill and a text attachment."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -219,10 +220,23 @@ def orchestrated_skills(binary):
             source = folder / "SKILL.md"
             source.write_text("---\nname: route\ndescription: Route this request\n---\nRead the arguments.")
             source.chmod(0o600)
+            if plus:
+                scope = hashlib.sha256(b"offline\noffline-fixture").hexdigest()
+                profile = home / ".ansa/model-defaults" / scope / "orchestrate-plus"
+                profile.mkdir(mode=0o700, parents=True)
+                roles = dict.fromkeys(("strong", "medium", "weak"),
+                                      {"model": "gpt-6.1-sol", "effort": None})
+                settings = profile / "generation.json"
+                settings.write_text(json.dumps({"version": 1, **roles}))
+                settings.chmod(0o600)
             with carbon(binary, root, home, cwd) as screen:
-                screen.send(b"\t" * (3 if plus else 2))
+                if plus:
+                    screen.send(b"\t\t")
+                else:
+                    local(screen, "/orchestrate")
                 mode = "Orchestrate+" if plus else "Orchestrate"
-                until(screen, lambda _: mode in screen.vt.line(-2), f"{mode} selected")
+                until(screen, lambda _: screen.vt.line(-2).strip().startswith(f"{mode} ·"),
+                      f"{mode} selected")
                 source.write_text(source.read_text().replace("Read the arguments.", "Use changed bytes."))
                 local(screen, "/route kkds")
                 until(screen, lambda _: any(row["kind"] == "done" for row in records(root))
@@ -230,7 +244,15 @@ def orchestrated_skills(binary):
                       f"{mode} completed the pinned slash skill")
                 rows = records(root)
                 accepted, = [row for row in rows if row["kind"] == "accepted"]
-                assert accepted["orchestration_lead"] and bool(accepted.get("orchestration_plus")) == plus
+                if plus:
+                    assert accepted["turn"].startswith("draft-plus-")
+                    assert accepted["draft"]["read_skill_context"] is True
+                    tools = accepted["next"]["tools"]["descriptors"]
+                    assert {tool["name"] for tool in tools} == {
+                        "list_skills", "read_skill", "read_skill_page",
+                    }
+                else:
+                    assert accepted["orchestration_lead"]
                 assert "call read_skill with name `route`" in accepted["text"]
                 assert accepted["text"].endswith("User task: kkds")
                 intent, = [row["invocation"] for row in rows if row["kind"] == "intent"]

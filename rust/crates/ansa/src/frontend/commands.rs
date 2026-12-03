@@ -98,8 +98,8 @@ const COMMANDS: &[Command] = &[
         description: "Show or set the context compaction percentage",
     },
     Command {
-        name: "/orchestrate",
-        description: "Work with a lead agent that can delegate tasks",
+        name: "/apply",
+        description: "Apply verified candidate changes: /apply RUN COMMIT",
     },
     Command {
         name: "/orchestrate+",
@@ -169,6 +169,7 @@ fn is_system_command(name: &str) -> bool {
                 | "/pr"
                 | "/run"
                 | "/send"
+                | "/orchestrate"
                 | "/propose"
                 | "/propose+"
                 | "/clarify"
@@ -359,6 +360,16 @@ impl Completion {
         let end = text[editor.cursor..]
             .find(char::is_whitespace)
             .map_or(text.len(), |offset| editor.cursor + offset);
+        if leading
+            && end == editor.cursor
+            && query != "/"
+            && is_system_command(query)
+            && !commands
+                .iter()
+                .any(|command| command.name == canonical(query))
+        {
+            return None;
+        }
         if !text[begin + 1..end]
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'+'))
@@ -625,6 +636,7 @@ mod tests {
             ("/terminals", "/term"),
             ("/retry", "/ret"),
             ("/attach", "/att"),
+            ("/orchestrate", "/orchestrate"),
         ] {
             assert!(is_system_command(name));
             assert!(Completion::at(&editor(prefix)).is_none());

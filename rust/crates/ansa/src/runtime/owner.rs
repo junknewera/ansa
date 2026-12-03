@@ -403,7 +403,11 @@ impl Owner {
                 && self.state.turn.is_some()
                 && self.resume_matches(self.recovery.as_ref()),
             mode: current
-                .filter(|receipt| !receipt.internal && receipt.mode != AgentMode::OrchestrationChat)
+                .filter(|receipt| {
+                    !receipt.internal
+                        && receipt.draft.is_none()
+                        && receipt.mode != AgentMode::OrchestrationChat
+                })
                 .map_or(self.state.user_mode, |receipt| receipt.mode),
             transcript_size: self.state.transcript().len(),
             preview: self.preview.clone(),
@@ -981,6 +985,15 @@ impl Owner {
                     delegate(&request, roles.as_ref(), invocation, stop)
                 }),
             )?
+        } else if current
+            .receipt
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.read_skill_context)
+        {
+            self.plan_tools
+                .compatible(&current.next.tools)
+                .ok_or("runtime_plan_skill_tools")?
         } else if current.next.tools.revision == self.plan_tools.advertisement().revision {
             self.plan_tools.clone()
         } else {
@@ -1409,10 +1422,11 @@ impl Owner {
             | CommandPayload::SubmitImages(submitted, _)
             | CommandPayload::SubmitWithRoles(submitted, _, _)
             | CommandPayload::Handoff(submitted)
-            | CommandPayload::DraftPlan(submitted, _) => {
+            | CommandPayload::DraftPlan(submitted, _, _) => {
                 let internal = matches!(command.payload, CommandPayload::Handoff(_));
                 let image_sha256 = match &command.payload {
                     CommandPayload::SubmitImages(_, images)
+                    | CommandPayload::DraftPlan(_, _, images)
                     | CommandPayload::SubmitWithRoles(_, images, _) => images
                         .iter()
                         .map(|image| image.sha256().to_owned())
@@ -1420,7 +1434,7 @@ impl Owner {
                     _ => Vec::new(),
                 };
                 let draft = match &command.payload {
-                    CommandPayload::DraftPlan(_, draft) => Some(draft.as_ref()),
+                    CommandPayload::DraftPlan(_, draft, _) => Some(draft.as_ref()),
                     _ => None,
                 };
                 let lead_profile = match &command.payload {
@@ -1618,7 +1632,7 @@ impl Owner {
             self.reject_pending_submit(&command, "terminal_workspace_busy");
             return Ok(());
         }
-        if matches!(&command.payload, CommandPayload::DraftPlan(_, draft)
+        if matches!(&command.payload, CommandPayload::DraftPlan(_, draft, _)
             if !draft.accepts_generation(&self.state.generation))
             || matches!(&command.payload, CommandPayload::SubmitWithRoles(_, _, roles)
                 if roles.strong != self.state.generation)
@@ -1627,10 +1641,9 @@ impl Owner {
             return Ok(());
         }
         let (submitted, internal, images) = match command.payload {
-            CommandPayload::Submit(submitted) | CommandPayload::DraftPlan(submitted, _) => {
-                (submitted, false, Vec::new())
-            }
+            CommandPayload::Submit(submitted) => (submitted, false, Vec::new()),
             CommandPayload::SubmitImages(submitted, images)
+            | CommandPayload::DraftPlan(submitted, _, images)
             | CommandPayload::SubmitWithRoles(submitted, images, _) => (submitted, false, images),
             CommandPayload::Handoff(submitted) => (submitted, true, Vec::new()),
             _ => return Err("submit_contract"),
@@ -2670,7 +2683,8 @@ impl Owner {
                     Err(code) => self.pause(code),
                     Ok(ProviderValue::Response(response)) => {
                         let current = self.state.turn.as_ref().ok_or("runtime_turn")?;
-                        if current.receipt.draft.is_some()
+                        if response.calls().is_empty()
+                            && current.receipt.draft.is_some()
                             && current.receipt.mode == AgentMode::Plan
                             && !response.orchestration_plan()?.is_read_only()
                         {
@@ -3436,7 +3450,9 @@ async fn native_draft_keeps_compacted_context_and_cancels_with_submit_queue_full
                 previous_prompt: None,
                 skill: None,
                 profile: None,
+                read_skill_context: false,
             }),
+            Vec::new(),
         );
         assert_eq!(
             handle.post(command("planner", draft)).await.unwrap(),

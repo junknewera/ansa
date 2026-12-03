@@ -16,7 +16,7 @@ from parity import session_cases
 MODES = {"work": "Work", "plan": "Plan", "planner": "Orchestrate",
          "orchestrate": "Orchestrate", "orchestrate+": "Orchestrate+",
          "propose": "Orchestrate", "propose+": "Orchestrate+"}
-DIRECT_MODES = ("orchestrate", "orchestrate+")
+DIRECT_MODES = ("orchestrate",)
 PROPOSAL_MODES = ("planner", "propose", "propose+")
 PLUS_MODES = ("orchestrate+", "propose+")
 MAX_IMAGES = 4
@@ -281,29 +281,34 @@ def capture(binary, root, home, workspace, env, arm, turns, deadline, git, input
         binding = rows[0]["configuration"]["binding"]
         if binding["requested_model"] != model:
             raise ValueError("unexpected initial model")
-        if mode in PLUS_MODES:
+        workflow = mode in (*PLUS_MODES, *PROPOSAL_MODES)
+        if workflow:
             route = arm["route"] if fixture_args is None else "siwc"
-            install_roles(home, route, binding["account"], arm["roles"])
+            selection = {"model": model, "effort": arm["effort"]}
+            roles = arm.get("roles") or dict.fromkeys(("strong", "medium", "weak"), selection)
+            install_roles(home, route, binding["account"], roles)
         if arm["effort"] is not None:
             before = len(parent_events())
             screen.send(f'/effort {arm["effort"]}\r')
             wait(lambda _: ready() and effort_selected(parent_events()[before:], model, arm["effort"],
                                                        screen.vt.line(-1)), "reasoning effort selection")
 
-        if mode not in PROPOSAL_MODES:
-            target = ("Work", "Plan", "Orchestrate", "Orchestrate+").index(MODES[mode])
-            for label in ("Plan", "Orchestrate", "Orchestrate+")[:target]:
+        if mode == "orchestrate":
+            submit("/orchestrate")
+            wait(lambda frame: ready() and selected(frame, "Orchestrate"), "direct delegation mode")
+        elif mode == "plan" or workflow:
+            for label in (("Plan", "Orchestrate+") if workflow else ("Plan",)):
                 screen.send(b"\t")
                 wait(lambda frame: ready() and selected(frame, label), "mode selection")
-        if mode == "orchestrate+":
-            model = arm["roles"]["strong"]["model"]
+        if workflow:
+            model = roles["strong"]["model"]
 
         answers = []
         image_inputs = []
         plan = None
         candidate = None
         result_workspace = workspace
-        if mode not in PROPOSAL_MODES:
+        if not workflow:
             for index, (message, images) in enumerate(zip(turns, turn_images)):
                 for count, image in enumerate(images, 1):
                     submit("/attach " + str(image["path"]))
@@ -338,65 +343,81 @@ def capture(binary, root, home, workspace, env, arm, turns, deadline, git, input
                 # Require the submitted draft to have left the editor.
                 wait(lambda _: screen.vt.line(-4) == "  ›", "chat editor clear")
         else:
-            message, = turns
-            requested_at = time.monotonic()
-            command = "/propose+" if mode == "propose+" else "/propose"
-            submit(f"{command} {message}")
+            for index, (message, images) in enumerate(zip(turns, turn_images)):
+                for count, item in enumerate(images, 1):
+                    submit("/attach " + str(item["path"]))
+                    wait(lambda _: screen.vt.line(-1).strip().startswith(f"Image attached ({count})"),
+                         "confirming image attachment")
+                if mode == "planner":
+                    message = "Only propose a plan for this task. Leave execution for a separate request.\n" + message
+                requested_at = time.monotonic()
+                prior_runs = set((home / ".ansa/orchestration").glob("**/ledger/init.json"))
+                before = len(parent_events())
+                submit(message)
 
-            previous = None
-
-            def drafted(frame):
-                offered = proposal(frame)
-                if not offered and "Plan paused" not in frame and "Agent paused" not in frame:
+                def drafted(frame):
+                    result = completed_draft(parent_events()[before:], None)
+                    if result:
+                        return result
+                    check_run_status(screen.vt.line(-1))
+                    if "Plan paused" in frame or "Agent paused" in frame:
+                        raise PendingPause("failed", "orchestration paused")
                     return None
-                result = completed_draft(parent_events(), previous)
-                return result if offered else None
 
-            def wait_for_draft(stage):
-                try:
-                    return wait(drafted, stage)
-                except TrialStopped as error:
-                    if error.status == "failed":
-                        observations["plan_failure"] = str(error)
-                    raise
-
-            turn, response = wait_for_draft("plan confirmation")
-            observations["first_visible_plan_seconds"] = round(time.monotonic() - requested_at, 3)
-            plan = json.loads(response_text(response))
-            if clarification:
-                (root / "plan-before-clarification.json").write_text(json.dumps(plan, ensure_ascii=False))
-                asked = clarification["question"].casefold() in " ".join(
-                    [plan["summary"], *(step["task"] for step in plan["steps"])]).casefold()
-                premature = (any((home / ".ansa/orchestration").glob("**/ledger/event-*.json"))
-                             or bool(git(workspace, "status", "--porcelain", "--untracked-files=all")))
-                observations["clarification_verified"] = asked and not premature
-                if not observations["clarification_verified"]:
-                    raise TrialStopped("failed", "required clarification missing or execution preceded reply")
-                previous = turn["turn"]
-                screen.send(b"\r" if "[Refine]" in visible(screen) else b"\x1b[B\r")
-                wait(lambda frame: ready() and "Enter a clarification for the plan" in frame,
-                     "clarification composer")
-                submit(clarification["answer"])
-                _, response = wait_for_draft("plan after clarification")
+                turn, response = wait(drafted, "draft result")
+                observations["draft_committed_seconds"] = round(time.monotonic() - requested_at, 3)
                 plan = json.loads(response_text(response))
-            frame = visible(screen)
-            observations["plan_seconds"] = round(time.monotonic() - requested_at, 3)
-            observations["start_available"] = "[Start]" in frame or "[Start read only]" in frame
-            (root / "plan-before-start.json").write_text(json.dumps(plan, ensure_ascii=False))
-            if mode == "planner":
-                screen.send(b"\x1b")
-                wait(lambda frame: ready() and not proposal(frame), "dismiss plan")
-            else:
-                if not observations["start_available"]:
-                    raise TrialStopped("failed", "Carbon did not admit plan execution")
-                screen.send(b"\r")
+                if images:
+                    verify_turn_images(images, message, turn, response)
+                    image_inputs.extend({"turn": index, "session": parent, "bytes": item["bytes"],
+                                         "media_type": item["media_type"], "sha256": item["sha256"]}
+                                        for item in images)
+                if clarification and index == 0:
+                    (root / "plan-before-clarification.json").write_text(json.dumps(plan, ensure_ascii=False))
+                    asked = clarification["question"].casefold() in " ".join(
+                        [plan["summary"], *(step["task"] for step in plan["steps"])]).casefold()
+                    premature = (any((home / ".ansa/orchestration").glob("**/ledger/init.json"))
+                                 or bool(git(workspace, "status", "--porcelain", "--untracked-files=all")))
+                    observations["clarification_verified"] = asked and not premature
+                    if not observations["clarification_verified"] or plan.get("requested_outcome") != "plan_only":
+                        raise TrialStopped("failed", "required clarification missing or execution preceded reply")
+                    wait(lambda _: ready() and "Ctrl+C stop" not in screen.vt.line(-2), "clarification composer")
+                    before = len(parent_events())
+                    submit(clarification["answer"])
+                    _, response = wait(drafted, "draft after clarification")
+                    plan = json.loads(response_text(response))
+
+                observations["plan_seconds"] = round(time.monotonic() - requested_at, 3)
+                (root / "plan-before-start.json").write_text(json.dumps(plan, ensure_ascii=False))
+                if plan.get("requested_outcome") == "plan_only":
+                    if mode != "planner":
+                        answers.append(plan["summary"])
+                    wait(lambda _: ready() and "Ctrl+C stop" not in screen.vt.line(-2), "chat ready")
+                    continue
+                if mode == "planner":
+                    raise TrialStopped("failed", "plan-only task attempted execution")
+
+                def started_or_offered(frame):
+                    if proposal(frame):
+                        return "confirm"
+                    if set((home / ".ansa/orchestration").glob("**/ledger/init.json")) - prior_runs:
+                        return "started"
+                    check_run_status(screen.vt.line(-1))
+                    return None
+
+                launched = wait(started_or_offered, "workflow admission")
+                observations["start_available"] = True
+                if launched == "confirm":
+                    wait(lambda frame: "[Start]" in frame or "[Start read only]" in frame,
+                         "host action approval")
+                    screen.send(b"\r")
 
                 def finished(frame):
-                    turn = completed_turn(parent_events(), lambda event: event["turn"].startswith("summary-"))
+                    turn = completed_turn(parent_events()[before:], lambda event: event["turn"].startswith("summary-"))
                     if turn and ready() and "Ctrl+C stop" not in screen.vt.line(-2):
                         return turn
                     check_run_status(screen.vt.line(-1))
-                    if "Plan paused" in frame or "Agent paused" in frame:
+                    if "Orchestration paused" in frame:
                         raise PendingPause("failed", "orchestration paused")
                     return None
 
@@ -410,13 +431,14 @@ def capture(binary, root, home, workspace, env, arm, turns, deadline, git, input
                     raise ValueError("invalid orchestration identity")
                 run = home / ".ansa/orchestration" / parent / run_id
                 wait(lambda _: (run / "summary-admitted").is_file(), "durable orchestration handoff")
-                candidate = candidate_for(run, workspace, input_commit, git)
-                if candidate is None and any(step["access"] == "write" for step in plan["steps"]):
+                verified = candidate_for(run, workspace, input_commit, git)
+                if verified is None and any(step["access"] == "write" for step in plan["steps"]):
                     raise TrialStopped("failed", "orchestration did not release a candidate")
-                if candidate is not None:
-                    if handoff.get("verified_candidate", {}).get("commit") != candidate:
+                if verified is not None:
+                    if handoff.get("verified_candidate", {}).get("commit") != verified:
                         raise ValueError("orchestration handoff identifies a different candidate")
-                    result_workspace = root / "candidate"
+                    candidate = verified
+                    result_workspace = root / f"candidate-{index}"
                     git(result_workspace.parent, "clone", "--quiet", "--no-local",
                         "--branch", "ansa-result", "--single-branch", str(run / "checkout"),
                         str(result_workspace))

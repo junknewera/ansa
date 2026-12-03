@@ -344,9 +344,7 @@ impl OpenRouter {
         }
         // The tool turn is complete on its own. A plain stop here only selects
         // the strict-final request; that unconstrained text is never admitted.
-        if request.final_format() == Some(FinalFormat::ChildResult)
-            && !request.tools.descriptors.is_empty()
-        {
+        if structured_tool_phase(request) {
             let response = self.send("POST", API, Some(body.clone()), None, stop)?;
             if choice(&response, model)?["finish_reason"] == "tool_calls" {
                 return decode(request, &response).map(attach_context);
@@ -573,6 +571,19 @@ fn final_choice_for<'a>(response: &'a Value, expected: &str) -> Result<&'a Value
     Ok(&choice["message"])
 }
 
+fn structured_tool_phase(request: &Request) -> bool {
+    !request.tools.descriptors.is_empty()
+        && match request.final_format() {
+            Some(FinalFormat::ChildResult) => true,
+            Some(FinalFormat::OrchestrationPlanWithPresentation) => {
+                let state = &request.epoch.exact_state;
+                state.text_field("purpose") == Ok("orchestration_plan")
+                    && state.text_field("tools_revision") == Ok(request.tools.revision.as_str())
+            }
+            _ => false,
+        }
+}
+
 pub(crate) fn decode(request: &Request, response: &Value) -> Result<AdmittedResponse> {
     let choice = choice(response, &request.binding.returned_model)?;
     let id = response["id"]
@@ -592,11 +603,11 @@ pub(crate) fn decode(request: &Request, response: &Value) -> Result<AdmittedResp
                 .as_str()
                 .ok_or("openrouter_mixed_output")?;
             if !text.trim().is_empty() {
-                match request.final_format() {
-                    None | Some(FinalFormat::ChildResult) => items.push(json!({"type":"message","phase":"commentary","id":format!("msg_{id}"),
-                        "role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]})),
-                    _ => return Err("openrouter_mixed_output"),
+                if request.final_format().is_some() && !structured_tool_phase(request) {
+                    return Err("openrouter_mixed_output");
                 }
+                items.push(json!({"type":"message","phase":"commentary","id":format!("msg_{id}"),
+                    "role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]}));
             }
         }
         let calls = message["tool_calls"]

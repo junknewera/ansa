@@ -244,7 +244,6 @@ impl Workbench {
         let slot = &mut self.slots[self.current];
         let images_allowed = !self.factory.offline
             && matches!(slot.kind, Kind::Main | Kind::Fork | Kind::Btw)
-            && self.orchestration_mode.is_none()
             && self.orchestration_stop.is_none()
             && self.refinement.is_none()
             && slot.state.available();
@@ -295,8 +294,11 @@ impl Workbench {
             return false;
         }
         if !matches!(slot.kind, Kind::Main | Kind::Fork | Kind::Btw)
-            || (text && !matches!(slot.state.mode, AgentMode::Basic | AgentMode::Plan))
-            || self.orchestration_mode.is_some()
+            || (text
+                && !matches!(
+                    slot.state.mode,
+                    AgentMode::Basic | AgentMode::Plan | AgentMode::LeadPlus
+                ))
             || self.orchestration_stop.is_some()
             || self.refinement.is_some()
             || !slot.state.available()

@@ -334,7 +334,7 @@ def report(spec, rows, arms, tasks):
         for name in ("wall_seconds", "admitted_responses", "dispatched_tools", "reported_tokens",
                      "http_attempts", "http_sent", "http_retries", "http_errors", "connect_retries",
                      "automatic_provider_retries", "provider_seconds", "tool_seconds",
-                     "first_visible_plan_seconds", "plan_seconds", "verifier_seconds"):
+                     "first_visible_plan_seconds", "draft_committed_seconds", "plan_seconds", "verifier_seconds"):
             values = [row.get(name, row.get("usage", {}).get(name))
                       for row in runs]
             present = [value for value in values if value is not None]

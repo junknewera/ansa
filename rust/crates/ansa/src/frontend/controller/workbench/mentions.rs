@@ -4,7 +4,7 @@ use crate::provider::contracts::{MAX_IMAGE_BYTES, image::MAX_ORIGINAL_IMAGE_BYTE
 
 impl Workbench {
     pub(super) fn prepare_mention_images(&mut self, text: &str, io: &Io) -> bool {
-        if self.orchestration_mode.is_some() || self.refinement.is_some() {
+        if self.refinement.is_some() {
             return false;
         }
         let slot = &self.slots[self.current];

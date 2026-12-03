@@ -2,7 +2,7 @@
 use super::{
     Access, AgentRole, Cancel, Candidate, ChildResult, ChildStatus, Factory, Frozen, Path, Request,
     Result, RoleProfile, Run, RunId, Step, Worktree, append_review_checks, fs, local,
-    plus::{Conversation, Phase, PhaseProgress},
+    plus::{Conversation, Coordinator, Phase, PhaseProgress},
     run_command_checks,
 };
 use crate::{
@@ -50,7 +50,7 @@ fn review_input(views: &Path, run: &Run, create: bool) -> Result<()> {
         "approved_clarification_decisions": run.decisions(),
         "approved_task_results": run.plus_results().map(|(id, session)| (id, serde_json::json!({
             "worker_session": session,
-            "result": run.result(id),
+            "result": run.recorded_result(id),
             "native_tool_evidence": run.recorded_tool_evidence(id).map(|evidence| super::plus::compact_tool_evidence(evidence, 3)),
         }))).collect::<std::collections::BTreeMap<_, _>>(),
     }))
@@ -73,6 +73,7 @@ fn brief(result: &ChildResult) -> serde_json::Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)] // The review uses the approved run and its existing execution context.
 pub(super) async fn review_candidate_plus(
     factory: &Factory,
     run: &Run,
@@ -81,6 +82,7 @@ pub(super) async fn review_candidate_plus(
     profile: &RoleProfile,
     stop: &Cancel,
     progress: &PhaseProgress<'_>,
+    coordinator: Option<&Coordinator>,
 ) -> Result<Candidate> {
     let scope = super::write_scope(run.plan());
     let storage = worktree.path().parent().ok_or("worktree_storage")?;
@@ -100,6 +102,7 @@ pub(super) async fn review_candidate_plus(
         stop,
         progress,
         step: None,
+        conversation_paths: None,
     };
     let repair_phase = Phase {
         workspace: worktree.path(),
@@ -185,12 +188,15 @@ pub(super) async fn review_candidate_plus(
             acceptance: "Return completed with a scoped correction plan, or blocked if approval is insufficient.".into(),
         };
         let planned = repair_phase
-            .run(
+            .coordinate(
                 coordination,
                 &profile.medium,
-                (AgentRole::Coordinator, "Coordinator · review correction"),
+                "Coordinator · review correction",
                 objective,
-                Conversation::OneShot,
+                coordinator.map_or(Conversation::OneShot, |shared| {
+                    Conversation::Continue(&shared.session)
+                }),
+                coordinator,
             )
             .await?;
         if planned.result.status != ChildStatus::Completed {

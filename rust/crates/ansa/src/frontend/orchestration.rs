@@ -45,9 +45,33 @@ pub(super) struct Proposal {
     pub read_only: bool,
     pub skill: Option<String>,
     pub profile: Option<RoleProfile>,
+    pub host_checks_approved: bool,
 }
 
 impl Proposal {
+    pub(super) fn requires_approval(&self, factory: &Factory) -> bool {
+        self.plan.requires_host_approval()
+            || self
+                .plan
+                .read_folder()
+                .is_some_and(|folder| !Path::new(folder).starts_with(&factory.settings.cwd))
+    }
+
+    pub(super) fn workflow(&self) -> bool {
+        self.seed.source_turn().0.starts_with("draft-plus-")
+    }
+
+    pub(super) fn revised(&self) -> bool {
+        let turn = &self.seed.source_turn().0;
+        turn.starts_with("draft-revise-") || turn.starts_with("draft-plus-revise-")
+    }
+
+    pub(super) fn read_skill_context(&self) -> bool {
+        self.seed
+            .draft_plan()
+            .is_some_and(|draft| draft.read_skill_context)
+    }
+
     pub(super) fn can_request_implementation(&self) -> bool {
         self.profile.is_some()
             && !self.read_only
@@ -77,7 +101,10 @@ impl Proposal {
         skill: Option<String>,
         profile: Option<RoleProfile>,
     ) -> Result<Self> {
-        if !plan.is_plan_only() && seed.source_turn().0.starts_with("draft-revise-") {
+        if !plan.is_plan_only()
+            && (seed.source_turn().0.starts_with("draft-revise-")
+                || seed.source_turn().0.starts_with("draft-plus-revise-"))
+        {
             plan.require_implementation();
         }
         if read_only && !plan.is_read_only() {
@@ -99,6 +126,7 @@ impl Proposal {
             read_only,
             skill,
             profile,
+            host_checks_approved: false,
         })
     }
 }
@@ -356,22 +384,30 @@ fn write_scope(plan: &Plan) -> Vec<String> {
 pub(super) struct RunView {
     pub id: String,
     pub plan: Plan,
+    pub shared_coordinator: bool,
     pub completed_steps: BTreeSet<String>,
     pub reviewing: bool,
     pub clarification_pending: bool,
+    pub clarification_rejection: Option<String>,
     pub pause_reason: Option<String>,
     pub agents: Vec<(String, AgentLine)>,
 }
 
 pub(super) struct Clarification {
     pub text: String,
+    pub source: Option<String>,
+    pub target: Option<String>,
     pub acknowledgement: oneshot::Sender<Result<()>>,
 }
 type Clarifications = mpsc::Receiver<Clarification>;
 
 fn accept_clarifications(run: &mut Run, inbox: &mut Clarifications) {
     while let Ok(message) = inbox.try_recv() {
-        let _ = message.acknowledgement.send(run.clarify(message.text));
+        let _ = message.acknowledgement.send(run.clarify_from(
+            message.text,
+            message.source,
+            message.target,
+        ));
     }
 }
 
@@ -490,6 +526,10 @@ fn publish_progress(
         })
         .collect();
     let mut view = RunView {
+        clarification_rejection: run.clarification_rejection().map(str::to_owned),
+        shared_coordinator: run
+            .context()
+            .is_some_and(|context| context.shared_coordinator),
         id: run.identity().run.clone(),
         plan: run.plan().clone(),
         completed_steps,
@@ -567,6 +607,10 @@ async fn execute_owned(
     progress: watch::Sender<Option<RunView>>,
     inbox: Clarifications,
 ) -> Result<Completed> {
+    let shared_coordinator = proposal.workflow();
+    if shared_coordinator && proposal.requires_approval(factory) && !proposal.host_checks_approved {
+        return Err("orchestration_approval_required");
+    }
     let started = now()?;
     let deadline = started + RUN_WINDOW_SECS;
     let parent = &proposal.seed.source_session().0;
@@ -581,7 +625,8 @@ async fn execute_owned(
         crate::context::input_capacity(window)
             .saturating_sub(crate::context::estimate_request_tokens(&parent))
     });
-    let (storage, identity) = run_directory(factory, parent)?;
+    let source_turn = shared_coordinator.then_some(&proposal.seed.source_turn().0);
+    let (storage, identity) = run_directory(factory, parent, source_turn.map(String::as_str))?;
     let submissions = 64;
     let mut run = Run::create_with_context(
         &storage.join("ledger"),
@@ -598,6 +643,8 @@ async fn execute_owned(
             model_window,
             handoff_tokens,
             conversation_plan,
+            shared_coordinator,
+            host_checks_approved: proposal.host_checks_approved,
             plus_profile: proposal
                 .profile
                 .as_ref()
@@ -607,7 +654,9 @@ async fn execute_owned(
             check_timeout_ms: Some(factory.settings.orchestration_check_timeout_ms),
         }),
     )?;
-    run.approve(&proposal.digest)?;
+    if !shared_coordinator {
+        run.approve(&proposal.digest)?;
+    }
     let candidate = match writer_workspace(factory, &run, &storage, false, stop) {
         Ok(candidate) => candidate,
         Err(code) => {
@@ -1070,7 +1119,7 @@ fn run_command_checks(
 // The host checks the frozen diff once against the private Git baseline.
 // The command verification directory itself has no Git metadata.
 fn candidate_diff_check(argv: &[String]) -> Option<super::carbon::OutputView> {
-    (argv == ["git", "diff", "--check"]).then(|| super::carbon::OutputView {
+    crate::orchestration::plan::native_diff_check(argv).then(|| super::carbon::OutputView {
         title: "git diff --check".into(),
         text: "Exit code 0\nChecked the frozen candidate against the baseline.".into(),
     })
@@ -1103,14 +1152,7 @@ fn passed_check(
     outcome: &crate::tools::registry::Outcome,
     output: &Json,
 ) -> Option<super::carbon::OutputView> {
-    use crate::provider::replay::{Effects, Execution};
-    if outcome.effects() != Effects::KnownResult
-        || outcome.execution() != Execution::Succeeded
-        || output.usize_field("exit_code") != Ok(0)
-        || output.field("cancelled").and_then(Json::boolean) == Ok(true)
-        || output.field("timed_out").and_then(Json::boolean) != Ok(false)
-        || output.field("cleanup_complete").and_then(Json::boolean) != Ok(true)
-    {
+    if !successful_process(outcome, output) {
         return None;
     }
     let mut text = String::from("Exit code 0\n");
@@ -1128,6 +1170,16 @@ fn passed_check(
         title: argv.join(" "),
         text,
     })
+}
+
+fn successful_process(outcome: &crate::tools::registry::Outcome, output: &Json) -> bool {
+    use crate::provider::replay::{Effects, Execution};
+    outcome.effects() == Effects::KnownResult
+        && outcome.execution() == Execution::Succeeded
+        && output.usize_field("exit_code") == Ok(0)
+        && output.field("cancelled").and_then(Json::boolean) != Ok(true)
+        && output.field("timed_out").and_then(Json::boolean) == Ok(false)
+        && output.field("cleanup_complete").and_then(Json::boolean) == Ok(true)
 }
 
 fn append_review_checks(
@@ -1408,13 +1460,17 @@ fn now() -> Result<u64> {
         .map_err(|_| "orchestration_clock")
 }
 
-fn run_directory(factory: &Factory, parent: &str) -> Result<(PathBuf, RunId)> {
+fn run_directory(factory: &Factory, parent: &str, turn: Option<&str>) -> Result<(PathBuf, RunId)> {
     use ring::rand::{SecureRandom, SystemRandom};
-    let mut bytes = [0; 16];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| "orchestration_random")?;
-    let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let id = if let Some(turn) = turn {
+        crate::protocol::legacy_json_v1::sha256(turn.as_bytes())[..32].to_owned()
+    } else {
+        let mut bytes = [0; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| "orchestration_random")?;
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
     let root = factory
         .settings
         .directory
@@ -1422,7 +1478,16 @@ fn run_directory(factory: &Factory, parent: &str) -> Result<(PathBuf, RunId)> {
         .join(parent);
     fs::create_private(&root).map_err(|_| "orchestration_storage")?;
     let path = root.join(&id);
-    fs::create_private_leaf(&path).map_err(|_| "orchestration_storage")?;
+    match fs::create_private_leaf(&path) {
+        Ok(_) => (),
+        Err(error) if turn.is_some() && error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let directory = fs::private_directory(&path).map_err(|_| "orchestration_storage")?;
+            if local::entry_exists(&directory, "ledger").map_err(|_| "orchestration_storage")? {
+                return Err("orchestration_workflow_saved");
+            }
+        }
+        Err(_) => return Err("orchestration_storage"),
+    }
     Ok((
         path,
         RunId {
@@ -1574,6 +1639,8 @@ fn recent_plan_links_scans_the_entire_inventory() {
             model_window: None,
             handoff_tokens: None,
             conversation_plan: false,
+            shared_coordinator: false,
+            host_checks_approved: false,
             plus_profile: None,
             check_timeout_ms: None,
         };
@@ -1786,6 +1853,162 @@ fn archived_candidate(
     })
 }
 
+fn apply_process_succeeded(outcome: &crate::tools::registry::Outcome) -> Result<bool> {
+    use crate::provider::replay::Effects;
+    match outcome.effects() {
+        Effects::NotStarted => Ok(false),
+        Effects::Unknown => Err("candidate_apply_effect_unknown"),
+        Effects::KnownResult => {
+            let output = std::str::from_utf8(outcome.output())
+                .ok()
+                .and_then(|bytes| Json::parse(bytes).ok())
+                .ok_or("candidate_apply_effect_unknown")?;
+            Ok(successful_process(outcome, &output))
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn apply_separates_successful_exit_from_successful_cleanup() {
+    use crate::tools::registry::Outcome;
+    for (exit, applied) in [(0, true), (1, false), (-1, false)] {
+        let output = serde_json::json!({
+            "exit_code": exit,
+            "cancelled": false,
+            "timed_out": false,
+            "cleanup_complete": true,
+        });
+        assert_eq!(
+            apply_process_succeeded(&Outcome::succeeded(output.to_string())),
+            Ok(applied)
+        );
+    }
+    assert_eq!(
+        apply_process_succeeded(&Outcome::failed_unknown()),
+        Err("candidate_apply_effect_unknown")
+    );
+}
+
+pub(super) fn apply_candidate(
+    factory: &Factory,
+    parent: &str,
+    id: &str,
+    commit: &str,
+    stop: &Cancel,
+) -> Result<()> {
+    use crate::provider::contracts::valid_id;
+    if !valid_id(parent) || !valid_id(id) {
+        return Err("run_identity");
+    }
+    let identity = RunId {
+        parent_session: parent.into(),
+        run: id.into(),
+    };
+    let storage = run_root(factory, parent).join(id);
+    let run = Run::open(&storage.join("ledger"), &identity)?;
+    let (root, _run_lease) = lock_writer_workspace(factory, stop)?;
+    let worktree = Worktree::reopen(&root, &storage, stop)?;
+    if super::publish::released_candidate(&storage, &worktree)? != commit {
+        return Err("candidate_apply_identity");
+    }
+    let candidate = archived_candidate(factory, &run, &storage, stop)?;
+    if candidate.commit != commit || !candidate.manual_checks.is_empty() {
+        return Err("candidate_apply_identity");
+    }
+    let frozen = worktree.inspect_candidate(commit, &write_scope(run.plan()), stop)?;
+    let registry = factory.settings.directory.join("terminal-workspaces");
+    let runner = ProcessRunner::new(
+        &storage.join("apply-jobs"),
+        &std::env::current_exe().map_err(|_| "process_executable")?,
+    )?;
+    let mut attempt = 0u64;
+    let (invocation, dispatched) = loop {
+        stop.check()?;
+        let call = format!("apply-candidate-{attempt}");
+        let invocation = Invocation {
+            operation: crate::protocol::legacy_json_v1::sha256(
+                format!("{id}\n{call}\n{commit}").as_bytes(),
+            ),
+            call,
+            name: "candidate_apply".into(),
+            revision: "ansa_candidate_apply_v1".into(),
+            arguments: Json::object(vec![("candidate", Json::string(commit)?)])?,
+        };
+        if !runner.has_job(&invocation)? {
+            break (invocation, false);
+        }
+        let outcome = runner
+            .recover_in(&invocation, Some(&registry))?
+            .ok_or("candidate_apply_effect_unknown")?;
+        if apply_process_succeeded(&outcome)? {
+            break (invocation, true);
+        }
+        // Only a new explicit Apply request reaches here, after a known
+        // result. The preimage checks still run before reserving another job.
+        attempt = attempt.checked_add(1).ok_or("candidate_apply_storage")?;
+    };
+    let workspace = local::WorkspaceWrite::acquire(&registry, &root, &root)?;
+    worktree.apply_candidate(
+        &root,
+        &frozen,
+        stop,
+        (!dispatched).then_some(|patch: &[u8]| {
+            let directory =
+                fs::private_directory(&storage).map_err(|_| "candidate_apply_storage")?;
+            let patch_file = "candidate.patch";
+            local::publish_recovered(&directory, patch_file, patch)
+                .map_err(|_| "candidate_apply_storage")?;
+            let patch_path = storage.join(patch_file);
+            let mut argv = vec![
+                "env".into(),
+                "-i".into(),
+                format!("PATH={}", std::env::var("PATH").unwrap_or_default()),
+            ];
+            argv.extend(
+                [
+                    "LC_ALL=C",
+                    "GIT_CONFIG_NOSYSTEM=1",
+                    "GIT_CONFIG_GLOBAL=/dev/null",
+                    "GIT_NO_LAZY_FETCH=1",
+                    "GIT_NO_REPLACE_OBJECTS=1",
+                    "GIT_TERMINAL_PROMPT=0",
+                    "git",
+                    "--no-pager",
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "apply",
+                    "--no-index",
+                    "--whitespace=nowarn",
+                    "--",
+                    crate::config::path_text(&patch_path)?,
+                ]
+                .map(str::to_owned),
+            );
+            let outcome = runner
+                .run_in(
+                    &invocation,
+                    &ProcessOptions {
+                        cwd: root.clone(),
+                        argv,
+                        timeout_ms: factory.settings.process_timeout_ms,
+                        output_bytes: 4096,
+                    },
+                    stop,
+                    Some(workspace),
+                )
+                .map_err(|_| "candidate_apply_effect_unknown")?;
+            if !apply_process_succeeded(&outcome)? {
+                return Err("candidate_apply_failed");
+            }
+            Ok(())
+        }),
+    )
+}
+
 pub(super) fn accept_manual_checks(
     factory: &Factory,
     parent: &str,
@@ -1847,6 +2070,57 @@ pub(super) fn resume(
     ))
 }
 
+// A completed parent chat turn is durable before its acknowledgement in the
+// run ledger. Reconcile this small handoff on resume using the original turn ID.
+fn recover_chat_handoffs(factory: &Factory, run: &mut Run, stop: &Cancel) -> Result<()> {
+    if run.plus_review_started() {
+        return Ok(());
+    }
+    let identity = run.identity().clone();
+    let catalog = factory.settings.catalog(factory.profile())?;
+    let selected = catalog.explicit(&identity.parent_session)?;
+    let prefix = format!("draft-chat-{}-", identity.run);
+    let mut budget = usize::MAX;
+    let mut forward = None;
+    let mut handoffs = Vec::new();
+    crate::session::journal_v1::inspect_read_only(
+        &selected.directory,
+        &mut budget,
+        || stop.check(),
+        |event| {
+            let turn = event.text_field("turn").unwrap_or_default();
+            if !turn.starts_with(&prefix) {
+                return Ok(());
+            }
+            match event.text_field("kind")? {
+                "response" => {
+                    let response =
+                        crate::session::codec_v1::load_response(event.field("response")?)?;
+                    let plan = response.orchestration_plan()?;
+                    forward = plan.chat_handoff().map(|(target, text)| {
+                        (turn.to_owned(), target.map(str::to_owned), text.to_owned())
+                    });
+                }
+                "done" => {
+                    if let Some(message) = forward.take().filter(|(source, _, _)| source == turn) {
+                        handoffs.push(message);
+                    }
+                }
+                "accepted" => forward = None,
+                _ => {}
+            }
+            Ok(())
+        },
+    )?;
+    for (source, target, text) in handoffs {
+        match run.clarify_from(text, Some(source), target) {
+            Ok(()) | Err("run_clarification_target") => (),
+            Err(code) => return Err(code),
+        }
+    }
+    Ok(())
+}
+
 async fn resume_owned(
     factory: &Factory,
     identity: RunId,
@@ -1866,7 +2140,7 @@ async fn resume_owned(
     if read_only && !run.plan().is_read_only() {
         return Err("plan_mode_read_only");
     }
-    if storage.join("manual-candidate.json").is_file() && !storage.join("release.json").exists() {
+    if storage.join("manual-candidate.json").is_file() || storage.join("release.json").is_file() {
         let context = run.context().ok_or("orchestration_context")?;
         let source = Request::load(&Json::parse(&context.configuration)?)?;
         factory.check_orchestration_context(&source)?;
@@ -1892,6 +2166,12 @@ async fn resume_owned(
             run.renew_deadline(now()?.saturating_add(RUN_WINDOW_SECS))?;
         }
         run.continue_run(&[])?;
+        if run
+            .context()
+            .is_some_and(|context| context.shared_coordinator)
+        {
+            recover_chat_handoffs(factory, &mut run, stop)?;
+        }
         return plus::schedule(
             factory, run, &storage, candidate, &profile, stop, progress, inbox,
         )

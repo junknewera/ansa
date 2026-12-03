@@ -146,7 +146,7 @@ impl Handle {
             | CommandPayload::SubmitImages(_, _)
             | CommandPayload::SubmitWithRoles(..)
             | CommandPayload::Handoff(_)
-            | CommandPayload::DraftPlan(_, _)
+            | CommandPayload::DraftPlan(_, _, _)
             | CommandPayload::Steer(_)
             | CommandPayload::SetGeneration(_)
             | CommandPayload::SetAutocompact(_) => &self.submits,

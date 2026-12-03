@@ -118,6 +118,7 @@ pub struct PlanDraft {
     pub(crate) previous_prompt: Option<String>,
     pub(crate) skill: Option<String>,
     pub(crate) profile: Option<String>,
+    pub(crate) read_skill_context: bool,
 }
 
 impl PlanDraft {
@@ -134,6 +135,9 @@ impl PlanDraft {
         }
         if let Some(profile) = &self.profile {
             fields.push(("profile", Json::string(profile)?));
+        }
+        if self.read_skill_context {
+            fields.push(("read_skill_context", Json::parse("true")?));
         }
         Json::object(fields)
     }
@@ -156,6 +160,8 @@ impl PlanDraft {
             previous_prompt: optional_text("previous_prompt")?,
             skill: optional_text("skill")?,
             profile: optional_text("profile")?,
+            read_skill_context: value.has("read_skill_context")
+                && value.field("read_skill_context")?.boolean()?,
         })
     }
 }
@@ -169,7 +175,7 @@ pub enum CommandPayload {
     /// Native-only synthesis input from the coordinator. Frontend wire
     /// decoders accept ordinary Submit and never construct this variant.
     Handoff(Submit),
-    DraftPlan(Submit, Box<PlanDraft>),
+    DraftPlan(Submit, Box<PlanDraft>, Vec<image::ImageInput>),
     Steer(Steer),
     SetGeneration(GenerationSelection),
     GetContext,
@@ -308,11 +314,16 @@ pub fn validate_command(command: &RuntimeCommand) -> Result<(), &'static str> {
         | CommandPayload::SubmitImages(submit, _)
         | CommandPayload::SubmitWithRoles(submit, _, _)
         | CommandPayload::Handoff(submit)
-        | CommandPayload::DraftPlan(submit, _) => {
+        | CommandPayload::DraftPlan(submit, _, _) => {
             if submit.text.is_empty() || !Json::text_fits_frame(&submit.text) {
                 return Err("submit_size");
             }
             if let CommandPayload::SubmitImages(_, images) = &command.payload {
+                image::validate_images(images)?;
+            }
+            if let CommandPayload::DraftPlan(_, _, images) = &command.payload
+                && !images.is_empty()
+            {
                 image::validate_images(images)?;
             }
             if let CommandPayload::SubmitWithRoles(_, images, profile) = &command.payload {

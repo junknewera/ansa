@@ -74,11 +74,11 @@ else:
             baseline | {"id": "proposal-plus", "mode": "propose+", "roles": roles,
                         "model": "gpt-6.2-sol", "effort": "high",
                         "binary": str(args.frontend_adapter.resolve())}]
-    tasks = [{"id": "patch", "modes": ["work", "planner", "propose", "propose+"],
+    tasks = [{"id": "patch", "modes": ["work", "planner", "propose", "propose+", "orchestrate+"],
               "turns": ["ORCHESTRATION_COMMAND_FIXTURE"]},
-             {"id": "delegation", "modes": ["orchestrate", "orchestrate+"],
+             {"id": "delegation", "modes": ["orchestrate"],
               "turns": ["ORCHESTRATION_DIRECT_FIXTURE"]},
-             {"id": "blocked", "modes": ["orchestrate", "orchestrate+"],
+             {"id": "blocked", "modes": ["orchestrate"],
               "turns": ["ORCHESTRATION_DIRECT_BLOCKED_FIXTURE"]},
              {"id": "dialogue", "modes": ["plan"], "turns": ["Read the value", "Read again"]}]
     spec = {"version": 1, "seed": "carbon-smoke", "repetitions": 1, "arms": arms,
@@ -94,23 +94,22 @@ else:
     report = json.loads((run / "report.json").read_text())
     trials = {(trial["task"], trial["arm"]): trial for trial in report["trials"]}
     assert all(trial["status"] == "pass" for trial in trials.values()), report
-    assert all(trials["patch", arm]["candidate"] for arm in ("proposal", "proposal-plus"))
+    assert all(trials["patch", arm]["candidate"] for arm in ("proposal", "proposal-plus", "plus"))
     assert trials["patch", "planner"]["candidate"] is None
     for task, response, tool_count in (
         ("delegation", "DIRECT_LEAD_COMPLETED", 2),
         ("blocked", "DIRECT_LEAD_BLOCKED: A person needs to be present.", 1),
     ):
-        for arm in ("orch", "plus"):
-            trial = trials[task, arm]
-            answer = json.loads((run / trial["id"] / "answer.json").read_text())
-            assert answer == {"answers": [response], "plan": None, "candidate": None}
-            assert len(trial["usage"]["sessions"]) == 2
-            assert trial["usage"]["dispatched_tools"] == tool_count
+        trial = trials[task, "orch"]
+        answer = json.loads((run / trial["id"] / "answer.json").read_text())
+        assert answer == {"answers": [response], "plan": None, "candidate": None}
+        assert len(trial["usage"]["sessions"]) == 2
+        assert trial["usage"]["dispatched_tools"] == tool_count
     assert trials["dialogue", "plan"]["usage"]["observed_generations"] == [
         {"requested": "gpt-6.1-luna", "returned": "gpt-6.1-luna", "effort": None}]
     assert {row["requested"] for row in trials["patch", "proposal-plus"]["usage"]["observed_generations"]} == {
         choice["model"] for choice in roles.values()}
-    assert trials["delegation", "plus"]["usage"]["observed_generations"] == [
+    assert trials["patch", "plus"]["usage"]["observed_generations"] == [
         {"requested": baseline["model"], "returned": baseline["model"], "effort": None}]
 
 

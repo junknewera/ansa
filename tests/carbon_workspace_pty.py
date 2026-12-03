@@ -1126,7 +1126,7 @@ def completion_and_help(screen, root, cwd):
     labels = [row[1] for row in command_rows]
     expected = {"/model", "/effort", "/login", "/theme", "/files", "/agents", "/sessions",
                 "/new", "/fork", "/btw", "/plan", "/copy", "/help", "/exit", "/autocompact",
-                "/orchestrate", "/orchestrate+", "/skills", "/mcp", "/hooks", "/steer"}
+                "/apply", "/orchestrate+", "/skills", "/mcp", "/hooks", "/steer"}
     assert set(labels) == expected and len(labels) == len(expected), "help does not give each command its own row"
     assert all(not re.search(r"\s{2,}/[a-z]+", row[2]) for row in command_rows), "help packed another command column into a row"
     assert not {"/run", "/pr"} & set(labels), "a removed command remains advertised"
@@ -3241,6 +3241,257 @@ def stale_capture_batch(screen, root, cwd):
     return "normal"
 
 
+def siwc_orchestrate_plus_workflow(screen, root, cwd, restart=False):
+    provider = root / "file-benchmark"
+    offset = 0
+    decisions = 0
+    steering = "For the verification step also look for the user's staged line"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=cwd)
+
+    def request(index):
+        nonlocal decisions
+        path = provider / f"request-{index + decisions - offset}.json"
+        if not path.exists():
+            return None
+        request = json.loads(path.read_text())
+        if "Interpret clarifications for the approved plan" in request["instructions"]:
+            assert request["model"] == "gpt-6.2-sol"
+            assert steering in json.dumps(request)
+            result(index, steering)
+            decisions += 1
+            return None
+        return request
+
+    def get(index):
+        received = None
+
+        def capture(_):
+            nonlocal received
+            received = request(index)
+            return received is not None
+
+        until(screen, capture, f"workflow request {index}")
+        return received
+
+    def send(index, items):
+        pending = provider / f"reply-{index + decisions - offset}.tmp"
+        pending.write_text(json.dumps(items))
+        pending.rename(pending.with_suffix(".json"))
+
+    def answer(index, text):
+        if not isinstance(text, str):
+            text = json.dumps(text)
+        send(index, [{"type": "message", "id": f"answer-{index}", "role": "assistant",
+                      "status": "completed", "content": [{"type": "output_text", "text": text}]}])
+
+    def plan(outcome, summary, steps=(), checks=()):
+        return {"schema_version": 1, "requested_outcome": outcome, "summary": summary,
+                "steps": list(steps), "checks": [], "command_checks": list(checks),
+                "manual_checks": [], "read_folder": None}
+
+    def result(index, summary):
+        answer(index, {"status": "completed", "summary": summary, "findings": ["Fixture evidence"]})
+
+    def step(step_id, task, access, depends=()):
+        return {"id": step_id, "task": task, "access": access, "paths": ["report.txt"],
+                "depends_on": list(depends), "acceptance": "Verified report"}
+
+    report = cwd / "report.txt"
+    report.write_text("before fixture\n")
+    check = cwd / "check.sh"
+    check.write_text("#!/bin/sh\nset -eu\ngrep -q '^after fixture$' report.txt\n")
+    check.chmod(0o700)
+    git("init", "-q")
+    git("add", "report.txt", "check.sh")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+        "commit", "-qm", "fixture")
+    report.write_text("before fixture\nuser staged edit\n")
+    git("add", "report.txt")
+    staged = git("diff", "--cached", "--binary")
+
+    until(screen, lambda _: ready(screen, "gpt-6.2-sol"), "SIWC adapter starts Carbon")
+    screen.send(b"\t\t")
+    until(screen, lambda _: "Orchestrate+" in screen.vt.line(-2), "Plus selected from Work")
+    screen.send("Outline a plan only\r")
+    configure_plus_roles(screen, pending=True)
+    req = get(0)
+    assert req["tools"] == [] and req["model"] == "gpt-6.2-sol"
+    assert "Outline a plan only" in json.dumps(req)
+    answer(0, plan("plan_only", "WORKFLOW_PLAN_ONLY"))
+    until(screen, lambda frame: "WORKFLOW_PLAN_ONLY" in frame and ready(screen, "gpt-6.2-sol"),
+          "plan returned in the same chat")
+    assert not (root / "home/.ansa/orchestration").exists()
+    assert len(journals(root)) == 1
+
+    screen.send("Fix and verify the report\r")
+    req = get(1)
+    assert req["model"] == "gpt-6.2-sol" and req["tools"] == []
+    answer(1, plan("implementation", "WORKFLOW_AUTOSTART",
+                   [step("edit", "Change the report", "write"),
+                    step("verify", "Inspect the completed report", "read", ["edit"])],
+                   [{"argv": ["git", "diff", "--check"]}]))
+    req = get(2)
+    assert req["model"] == "gpt-6.1-sol"
+    assert "coordinate this approved run" in json.dumps(req)
+    result(2, "SOL_RUN_CONTEXT")
+    req = get(3)
+    assert req["model"] == "gpt-6.1-sol"
+    assert "SOL_RUN_CONTEXT" in json.dumps(req)
+    screen.send(steering + "\r")
+    until(screen, lambda _: any(event["kind"] == "accepted" and event["text"] == steering
+                                for event in records(root)), "steering queued during Sol's turn")
+    result(3, "Replace before fixture with after fixture")
+    req = get(4)
+    assert req["model"] == "gpt-6.2-sol" and req["tools"] == []
+    assert "forward-STEP" in req["instructions"] and steering in json.dumps(req)
+    answer(4, plan("plan_only", "WORKFLOW_STEERING",
+                   [{"id": "forward-verify", "task": steering, "access": "read",
+                     "paths": [], "depends_on": [], "acceptance": "Check the staged line"}]))
+    req = get(5)
+    assert req["model"] == "gpt-6.1-luna"
+    assert "Replace before fixture with after fixture" in json.dumps(req)
+    assert steering not in json.dumps(req)
+    token = re.search(r"instruction_token is ([a-f0-9]{64})\.", req["instructions"])[1]
+    send(5, [{"type": "function_call", "id": "workflow-edit", "call_id": "workflow-call",
+              "namespace": "omh", "name": "edit_file",
+              "arguments": json.dumps({"path": "report.txt", "old_text": "before fixture",
+                                       "new_text": "after fixture", "instruction_token": token}),
+              "status": "completed"}])
+    req = get(6)
+    outcomes = [json.loads(entry["output"]) for entry in req["input"]
+                if entry.get("type") == "function_call_output"]
+    assert len(outcomes) == 1 and outcomes[0]["applied"], outcomes
+    def forwarded():
+        events = (json.loads(path.read_text())["body"]["event"] for path in
+                  (root / "home/.ansa/orchestration").glob("*/*/ledger/event-*.json"))
+        return [event for event in events if event["event"] == "clarification"]
+
+    until(screen, lambda _: any(event["text"] == steering for event in forwarded()),
+          "Astra's instruction saved for the active run")
+    [handoff] = forwarded()
+    assert handoff["target"] == "verify" and handoff["source"].startswith("draft-chat-")
+    send(6, None)
+    def paused(frame):
+        request(7)
+        return "Orchestration paused" in frame
+
+    until(screen, paused, "provider ended after the saved edit")
+    if restart:
+        sessions = root / "home/.ansa/sessions"
+        parent = next(directory.name for directory in sessions.iterdir()
+                      if any(event["kind"] == "accepted" and event["text"] == "Outline a plan only"
+                             for event in session_cases.decode({
+                                 part.name: part.read_bytes() for part in directory.glob("part-*.log")
+                             })))
+        original = screen
+        local(original, "/exit")
+        original.result = original.finish()
+        assert original.result["exit"] == 0
+        old_wire = root / "wire-before-restart"
+        provider.rename(old_wire)
+        provider.mkdir()
+        offset = 7 + decisions
+        size = (110, 44)
+        screen = Pty(original.child.args[0], root, root / "home", cwd, "", True, size=size,
+                     argv=["--frontend-fixture", str(root), "siwc-carbon", parent])
+        screen.vt = Terminal(*size)
+        original.additional_screens = [("workflow-reopened", screen)]
+        until(screen, lambda _: ready(screen, "gpt-6.2-sol"), "parent reopened")
+        local(screen, "/sessions")
+        until(screen, lambda frame: "Resume orchestration" in frame, "saved workflow can resume")
+        screen.send(b"\r")
+    else:
+        local(screen, "/retry")
+    resumed = get(7)
+    repeated = [json.loads(entry["output"]) for entry in resumed["input"]
+                if entry.get("type") == "function_call_output"]
+    assert repeated == outcomes
+    result(7, "REPORT_EDITED")
+    req = get(8)
+    assert req["model"] == "gpt-6.1-sol" and "REPORT_EDITED" in json.dumps(req)
+    result(8, "SOL_ACCEPTED_EDIT")
+    req = get(9)
+    serialized = json.dumps(req)
+    assert req["model"] == "gpt-6.1-sol" and "SOL_ACCEPTED_EDIT" in serialized
+    assert steering in serialized
+    result(9, "Inspect the verified report and check the staged line")
+    req = get(10)
+    assert req["model"] == "gpt-6.1-luna"
+    assert "check the staged line" in json.dumps(req)
+    assert decisions == 1
+    result(10, "REPORT_INSPECTED")
+    req = get(11)
+    assert req["model"] == "gpt-6.1-sol" and "SOL_ACCEPTED_EDIT" in json.dumps(req)
+    result(11, "SOL_ACCEPTED_INSPECTION")
+    req = get(12)
+    assert req["model"] == "gpt-6.2-sol" and "Perform the whole candidate" in json.dumps(req)
+    result(12, "ASTRA_ACCEPTED")
+    req = get(13)
+    assert req["model"] == "gpt-6.2-sol"
+    answer(13, "WORKFLOW_CANDIDATE_READY")
+    until(screen, lambda frame: "WORKFLOW_CANDIDATE_READY" in frame
+          and ready(screen, "gpt-6.2-sol") and "Ctrl+C stop" not in screen.vt.line(-2)
+          and any(event["kind"] == "done" and event["turn"].startswith("summary-") for event in records(root)),
+          "autostart run reaches final report")
+
+    release, = (root / "home/.ansa/orchestration").glob("*/*/release.json")
+    commit = json.loads(release.read_text())["candidate"]
+    preimage = "before fixture\nuser staged edit\n"
+    assert report.read_text() == preimage
+    assert git("diff", "--cached", "--binary") == staged
+    drift = preimage + "late local edit\n"
+    report.write_text(drift)
+    local(screen, f"/apply {release.parent.name} {commit}")
+    until(screen, lambda frame: "verified candidate is still available" in " ".join(frame.split()),
+          "conflicting local edit leaves the candidate available")
+    assert report.read_text() == drift and json.loads(release.read_text())["candidate"] == commit
+    assert git("diff", "--cached", "--binary") == staged
+    report.write_text(preimage)
+    local(screen, f"/apply {release.parent.name} {commit}")
+    until(screen, lambda frame: "Verified changes applied" in frame, "candidate applied")
+    assert report.read_text() == "after fixture\nuser staged edit\n"
+    assert git("diff", "--cached", "--binary") == staged
+    screen.send("Prepare a change requiring a separate host command\r")
+    req = get(14)
+    assert req["model"] == "gpt-6.2-sol"
+    answer(14, plan("implementation", "HOST_CHECK_REQUIRES_APPROVAL",
+                    [step("edit", "Change the report again", "write")],
+                    [{"argv": ["./check.sh"]}]))
+    until(screen, lambda frame: "HOST_CHECK_REQUIRES_APPROVAL" in frame and "Start" in frame,
+          "host check requires actual approval")
+    assert len(list((root / "home/.ansa/orchestration").glob("*/*/ledger"))) == 1
+    assert not (provider / f"request-{15 + decisions - offset}.json").exists()
+    escape(screen)
+    local(screen, "/exit")
+    if restart:
+        screen.result = screen.finish()
+        assert screen.result["exit"] == 0 and screen.result["termios_restored"] and screen.result["flags_restored"]
+    return "normal"
+
+
+def solo_plan_then_work(screen, root, cwd):
+    local(screen, "/plan")
+    until(screen, lambda _: "Plan" in screen.vt.line(-2), "solo Plan selected")
+    planning = "Plan a change to the report"
+    screen.send(planning + "\r")
+    until(screen, lambda _: completed(root, planning) and "Ctrl+C stop" not in screen.vt.line(-2)
+          and ready(screen), "solo plan completed")
+    local(screen, "/plan")
+    until(screen, lambda _: "Plan" not in screen.vt.line(-2), "return from Plan to Work")
+    implementing = "Implement the report change"
+    screen.send(implementing + "\r")
+    until(screen, lambda _: completed(root, implementing), "same conversation accepted Work")
+    assert len(journals(root)) == 1
+    assert not (root / "home/.ansa/orchestration").exists()
+    planned, implemented = [event for event in records(root) if event["kind"] == "accepted"]
+    assert planned["mode"] == "plan" and implemented["mode"] == "basic"
+    assert any(item.get("content") == planning for item in implemented["next"]["input"])
+    local(screen, "/exit")
+    return "normal"
+
+
 def main():
     cases = [("input-copy-resize", input_and_copy), ("mouse-copy-resize", mouse_copy),
              ("mouse-selection-scroll", selection_scroll),
@@ -3254,6 +3505,7 @@ def main():
              ("native-terminal-panel", native_terminal_panel),
              ("model-effort-pair", model_effort_pair),
              ("matugen-palette", matugen_palette),
+             ("solo-plan-then-work", solo_plan_then_work),
              ("plan-agent-inherits", plan_agent_inherits),
              ("session-agent-titles-restart", session_agent_titles_restart),
              ("orchestration-direct", orchestration_direct),
@@ -3284,6 +3536,8 @@ def main():
              ("siwc-public-progress", siwc_public_progress),
              ("siwc-shell-colors", siwc_shell_colors),
              ("siwc-orchestrate-plus", siwc_orchestrate_plus),
+             ("siwc-orchestrate-plus-workflow", siwc_orchestrate_plus_workflow),
+             ("siwc-orchestrate-plus-workflow-restart", lambda *args: siwc_orchestrate_plus_workflow(*args, restart=True)),
              ("siwc-orchestrate-plus-budget", siwc_orchestrate_plus_budget),
              ("siwc-orchestrate-plus-budget-configured", lambda screen, root, cwd: siwc_orchestrate_plus_budget(screen, root, cwd, capped=True)),
              ("siwc-orchestrate-plus-implement", siwc_orchestrate_plus_implement),
@@ -3293,11 +3547,26 @@ def main():
              ("siwc-orchestrate-plus-blocked-rejected", lambda *args: siwc_orchestrate_plus_blocked(*args, reject=True))]
     transport_cases = {"siwc-stale-capture-batch", "openrouter-orchestration", "siwc-orchestration", "siwc-orchestration-direct", "siwc-direct-edit-check", "siwc-terminal-exec", "siwc-terminal-progress", "siwc-public-progress", "siwc-public-summary", "siwc-shell-colors",
                        *(name for name, _ in cases if name.startswith("siwc-orchestrate-plus"))}
+    legacy_plans = {
+        "mouse-history-send-child-escape", "plan-agent-inherits", "session-agent-titles-restart",
+        "orchestration-candidate", "orchestration-whitespace-repair",
+        "orchestration-review-resume", "orchestration-review-resume-multiple",
+        "active-plan-clarification", "pending-plan-clarification-restart",
+        "openrouter-orchestration", "siwc-orchestration",
+        *(name for name, _ in cases if name.startswith("siwc-orchestrate-plus")
+          and not name.startswith("siwc-orchestrate-plus-workflow")),
+    }
     parser = argparse.ArgumentParser()
+    parser.add_argument("--legacy-plans", action="store_true",
+                        help="Exercise the retired proposal UI against a historical binary")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--case", action="append", choices=[name for name, _ in cases], dest="selected_cases")
     args = parser.parse_args()
+    if args.selected_cases and any((name in legacy_plans) != args.legacy_plans
+                                   for name in args.selected_cases):
+        parser.error("Proposal-era cases require --legacy-plans and a historical binary")
+    cases = [(name, case) for name, case in cases if (name in legacy_plans) == args.legacy_plans]
     args.output.mkdir(parents=True, exist_ok=False)
     if args.selected_cases:
         cases = [(name, case) for name, case in cases if name in args.selected_cases]
@@ -3323,7 +3592,7 @@ def main():
                 cwd.chmod(0o700)
                 if name.startswith("siwc-"):
                     seed_siwc(home)
-                if name == "siwc-stale-capture-batch":
+                if name == "siwc-stale-capture-batch" or name.startswith("siwc-orchestrate-plus-workflow"):
                     (root / "file-benchmark").mkdir()
                 if name == "siwc-direct-edit-check":
                     (root / "direct-edit-check").touch()

@@ -1267,10 +1267,12 @@ fn plus_fixture_response(
         Some("ansa_child_result_v1") if task.starts_with("Approved coordinator clarification for this assignment")
             && task.contains("EXAMINE_STAGED_FILES") =>
             ("worker-clarified", weak, desired("blocked", "Read-only Git status unavailable", &[])),
+        Some("ansa_child_result_v1") if task.contains("You coordinate this approved run.") =>
+            ("begin-workflow", medium, completed("PERSISTENT_SOL_CONTEXT")),
         Some("ansa_child_result_v1") if task.starts_with("You are the coordinator") =>
             ("coordinate", medium, completed("ORIGINAL_COORDINATOR")),
         Some("ansa_child_result_v1") if task.starts_with("You are a fresh coordinator") => {
-            if seen("ORIGINAL_COORDINATOR") || !task.contains("FRESH_DECISION") {
+            if (seen("ORIGINAL_COORDINATOR") && !seen("PERSISTENT_SOL_CONTEXT")) || !task.contains("FRESH_DECISION") {
                 return Err("fixture_replan_context");
             }
             ("fresh-coordinate", medium, completed("FRESH_COORDINATOR"))
@@ -1298,7 +1300,7 @@ fn plus_fixture_response(
                 ("quick-verify", medium, completed("QUICK_VERIFIED"))
             } else if task.contains("FRESH_EVIDENCE") && seen("FRESH_COORDINATOR") {
                 ("fresh-verify", medium, completed("FRESH_VERIFIED"))
-            } else if task.contains("WORKER_WITHOUT_EVIDENCE") && (task.contains("\nApproved task\n") || seen("Use another method")) {
+            } else if task.contains("WORKER_WITHOUT_EVIDENCE") && (task.contains("\nApproved task\n") || seen("Use another method") || seen("PERSISTENT_SOL_CONTEXT")) {
                 ("reject", medium, desired("changes_requested", "Use another method", &["Missing evidence"]))
             } else {
                 return Err("fixture_coordinator_context");

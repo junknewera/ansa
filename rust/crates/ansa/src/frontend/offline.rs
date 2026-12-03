@@ -122,6 +122,13 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
     #[cfg(not(feature = "frontend-test-adapter"))]
     let single = false;
     let lead = request.epoch.exact_state.text_field("purpose") == Ok("orchestration_lead");
+    let planning_skill = request.epoch.exact_state.text_field("purpose")
+        == Ok("orchestration_plan")
+        && request
+            .tools
+            .descriptors
+            .iter()
+            .any(|tool| tool.name == "read_skill");
     let inline = request.epoch.exact_state.text_field("purpose") == Ok("orchestration_chat")
         && request
             .input
@@ -158,7 +165,7 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
     }
     let id = sha256(request.save()?.dump().as_bytes());
     const BLOCKED: &str = "A person needs to be present.";
-    if lead
+    if (lead || planning_skill)
         && let Some((name, _)) = user
             .strip_prefix("Use the pinned local skill `")
             .and_then(|text| text.split_once("` for this request."))
@@ -225,7 +232,14 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
         let repair_whitespace = user.starts_with("Исправьте в согласованных путях")
             && user.contains("git diff --check: report.txt:1: trailing whitespace.");
         let operation = if repair_whitespace
-            || user.starts_with("Синтетическая правка отчёта")
+            || ((user.starts_with("Синтетическая правка отчёта")
+                || (user.starts_with("Assigned task")
+                    && user.contains("Синтетическая правка отчёта")))
+                && request
+                    .tools
+                    .descriptors
+                    .iter()
+                    .any(|tool| tool.name == "edit_file"))
             || user.contains("Direct fixture report edit")
             || (single && user == "ORCHESTRATION_COMMAND_FIXTURE")
         {
@@ -267,7 +281,28 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
             return orchestration_response(request, &id, vec![item]).map(Some);
         }
     }
+    let skill_result = last.filter(|item| {
+        item.text_field("type") == Ok("function_call_output")
+            && item
+                .text_field("call_id")
+                .is_ok_and(|call| call.starts_with("orch_skill_"))
+    });
     let text = match request.final_format() {
+        Some(FinalFormat::OrchestrationPlanWithPresentation)
+            if planning_skill && let Some(result) = skill_result =>
+        {
+            let skill = Json::parse(result.text_field("output")?)?;
+            serde_json::json!({
+                "schema_version": 1,
+                "requested_outcome": "plan_only",
+                "summary": format!("Read the pinned local skill {}.", skill.text_field("name")?),
+                "steps": [],
+                "checks": [],
+                "command_checks": [],
+                "manual_checks": [],
+                "read_folder": null,
+            }).to_string()
+        }
         Some(FinalFormat::OrchestrationPlan | FinalFormat::OrchestrationPlanWithCommands | FinalFormat::OrchestrationPlanWithReadFolder | FinalFormat::OrchestrationPlanWithOutcome | FinalFormat::OrchestrationPlanWithPresentation) if user == "ORCHESTRATION_CLARIFICATION_FIXTURE" => serde_json::json!({
             "schema_version": 1, "summary": "Read and compare two files", "checks":[], "manual_checks":[], "steps": [
                 {"id":"first", "task":"Review first fixture file", "access":"read", "paths":["first.txt"], "depends_on":[], "acceptance":"Keep the first file intact"},
@@ -318,7 +353,7 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
                     call.starts_with("orch_read_file_") && output.text_field("content").is_ok_and(|diff| diff.contains("-before fixture") && diff.contains("+after fixture"))
                 };
             }
-            serde_json::json!({"status": if success { "completed" } else { "blocked" }, "summary":"Синтетический результат проверки", "findings":[]}).to_string()
+            serde_json::json!({"status": if success { "completed" } else { "blocked" }, "summary":"Синтетический результат проверки", "findings": if success { vec!["Fixture evidence"] } else { vec![] }}).to_string()
         },
         None if single && last.is_some_and(|item| {
             item.text_field("call_id")
@@ -331,10 +366,7 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
             "Offline fixture edit complete.".to_owned()
         },
         None if inline => "DIRECT_SIDE_ANSWER".to_owned(),
-        None if lead && let Some(result) = last.filter(|item| {
-            item.text_field("type") == Ok("function_call_output")
-                && item.text_field("call_id").is_ok_and(|call| call.starts_with("orch_skill_"))
-        }) => {
+        None if lead && let Some(result) = skill_result => {
             let skill = Json::parse(result.text_field("output")?)?;
             format!("Read the pinned local skill {}.", skill.text_field("name")?)
         },
@@ -384,7 +416,9 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
         {
             plan = plan.with("read_folder", Json::parse("null")?)?;
         }
-        if request.final_format().is_some_and(FinalFormat::has_outcome) {
+        if request.final_format().is_some_and(FinalFormat::has_outcome)
+            && !plan.has("requested_outcome")
+        {
             let write = plan
                 .field("steps")?
                 .elements()?
@@ -392,7 +426,9 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
                 .any(|step| step.text_field("access") == Ok("write"));
             plan = plan.with(
                 "requested_outcome",
-                s(if write {
+                s(if user.starts_with("Only propose a plan for this task.") {
+                    "plan_only"
+                } else if write {
                     "implementation"
                 } else {
                     "investigation"
