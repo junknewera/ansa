@@ -799,13 +799,6 @@ struct CreateIntent {
     foreground: bool,
     plan_only: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OrchestrationMode {
-    Standard,
-    Plus,
-    Review,
-}
-
 struct PlanningContext {
     profile: Option<RoleProfile>,
     pending_draft: Option<RuntimeCommand>,
@@ -845,6 +838,10 @@ enum SummaryDispatch {
 enum ClarificationDraft {
     Composer(String),
     Popup(Vec<u8>),
+    Chat {
+        turn: String,
+        target: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -881,6 +878,11 @@ enum Job {
         owner: RuntimeIncarnation,
         from_clipboard: bool,
         result: Result<attachments::Attachment>,
+    },
+    CandidateApplied {
+        owner: String,
+        token: u64,
+        result: Result<()>,
     },
     ManualAccepted {
         owner: String,
@@ -1262,7 +1264,6 @@ struct Workbench {
     agent_history: Option<(String, Vec<orchestration::RunView>)>,
     orchestration_handoffs: BTreeMap<String, String>,
     orchestration_summary: BTreeMap<String, CommandId>,
-    orchestration_mode: Option<OrchestrationMode>,
     live_delegates: tokio::sync::watch::Receiver<crate::frontend::sessions::LiveDelegates>,
     agent_summaries_loading: bool,
     agent_summaries_pending: bool,
@@ -1399,7 +1400,6 @@ impl Workbench {
             agent_history: None,
             orchestration_handoffs: BTreeMap::new(),
             orchestration_summary: BTreeMap::new(),
-            orchestration_mode: None,
             refinement: None,
             plan_after_roles: None,
             menu: None,
@@ -1576,7 +1576,6 @@ impl Workbench {
         self.cancel_editor_request();
         self.slots[self.current].sending_mention = false;
         self.current = index;
-        self.orchestration_mode = None;
         self.refinement = None;
         self.slots[index].refresh = Instant::now();
         self.slots[index].resync = true;
@@ -2632,6 +2631,61 @@ impl Workbench {
             self.menu = Some(Menu::DraftingPlan);
         }
     }
+    fn retry_workflow(&mut self, io: &Io) -> bool {
+        let slot = &self.slots[self.current];
+        if let Some(view) = self
+            .orchestration_views
+            .get(&slot.id)
+            .filter(|view| view.pause_reason.is_some())
+        {
+            self.resume_orchestration(
+                RunId {
+                    parent_session: slot.id.clone(),
+                    run: view.id.clone(),
+                },
+                io,
+            );
+            return true;
+        }
+        let Some(submit) = slot
+            .state
+            .snapshot
+            .as_ref()
+            .filter(|view| view.durable && view.state == "completed")
+            .and_then(|view| view.submit.clone())
+            .filter(|id| id.0.starts_with("draft-plus-"))
+        else {
+            return false;
+        };
+        if !self.can_job(io) || !self.slots[self.current].state.available() {
+            return false;
+        }
+        self.cancel_modal();
+        let slot = &mut self.slots[self.current];
+        let command = slot.state.command(&slot.handle, CommandPayload::GetContext);
+        let id = command.command.clone();
+        if !slot
+            .state
+            .post_command(&slot.handle, command, &mut slot.replies, false)
+        {
+            return false;
+        }
+        self.planning_context = Some(PlanningContext {
+            profile: None,
+            pending_draft: None,
+            resume: None,
+            preserve_draft: true,
+            awaiting_context: true,
+            command: id,
+            turn: TurnId(submit.0.clone()),
+            submit,
+            owner: slot.id.clone(),
+            token: self.modal_token,
+        });
+        self.menu = Some(Menu::DraftingPlan);
+        true
+    }
+
     fn open_models(&mut self, effort: bool, io: &Io) {
         if self.slots[self.current].kind == Kind::Console {
             self.report(io, "The command panel has no model");
@@ -2717,30 +2771,18 @@ impl Workbench {
             self.report(io, "Mode can change after the current request finishes");
             return;
         }
-        let review = self.orchestration_mode == Some(OrchestrationMode::Review);
         let can_orchestrate = self.factory.orchestration_route().is_ok();
-        self.orchestration_mode = (slot.state.mode == AgentMode::LeadPlus && can_orchestrate)
-            .then_some(OrchestrationMode::Review);
         self.refinement = None;
         slot.state.mode = match slot.state.mode {
-            _ if review => AgentMode::Basic,
             AgentMode::Basic | AgentMode::OrchestrationChat => AgentMode::Plan,
-            AgentMode::Plan if can_orchestrate => AgentMode::Lead,
-            AgentMode::Lead => AgentMode::LeadPlus,
-            AgentMode::Plan | AgentMode::LeadPlus => AgentMode::Basic,
+            AgentMode::Plan | AgentMode::Lead if can_orchestrate => AgentMode::LeadPlus,
+            AgentMode::Plan | AgentMode::Lead | AgentMode::LeadPlus => AgentMode::Basic,
         };
         slot.state.mode_ready = true;
-        self.factory
-            .set_editor_mode(if self.orchestration_mode.is_some() {
-                AgentMode::Plan
-            } else {
-                slot.state.mode
-            });
+        self.factory.set_editor_mode(slot.state.mode);
         let mode = match slot.state.mode {
-            AgentMode::Lead => "Orchestrate",
             AgentMode::LeadPlus => "Orchestrate+",
             AgentMode::Plan => "Planning",
-            _ if self.orchestration_mode.is_some() => "Review plan",
             _ => "Work",
         };
         self.report(io, mode);
@@ -2783,8 +2825,9 @@ impl Workbench {
         io: &Io,
     ) -> bool {
         let state = &self.slots[self.current].state;
-        if state.attachment_loading || state.has_attachments() {
-            self.report(io, "Send or clear attachments before delegating a task");
+        let workflow = state.mode == AgentMode::LeadPlus;
+        if state.attachment_loading || (!workflow && state.has_attachments()) {
+            self.report(io, "Wait for the attachment or send it in Orchestrate+");
             return false;
         }
         if self.slots[self.current]
@@ -2820,13 +2863,9 @@ impl Workbench {
         if !self.can_job(io) {
             return false;
         }
-        let profile = if matches!(
-            self.orchestration_mode,
-            Some(OrchestrationMode::Plus | OrchestrationMode::Review)
-        ) {
+        let profile = if workflow {
             match self.factory.role_profile() {
                 Ok(Some(profile)) => Some(profile),
-                Ok(None) if self.orchestration_mode == Some(OrchestrationMode::Review) => None,
                 Ok(None) => {
                     if self.open_role_picker(io) {
                         self.plan_after_roles = Some((text.into(), skill, repair));
@@ -2870,11 +2909,29 @@ impl Workbench {
             },
             None => None,
         };
-        let mut draft =
-            self.factory
-                .plan_draft(read_only, instructions.as_deref(), profile.is_some());
+        let mut draft = self.factory.plan_draft(
+            read_only,
+            instructions.as_deref(),
+            profile.is_some(),
+            workflow,
+        );
+        if workflow {
+            draft.instructions.push_str(concat!(
+                "\nFor this chat turn, decide from the user's intent whether to answer, ",
+                "present a plan, or carry out work. Answer conversational questions and ask ",
+                "necessary clarifying questions in summary with requested_outcome plan_only, ",
+                "empty steps, and no checks. A request to only plan also uses plan_only, with ",
+                "the full useful plan in summary and optional descriptive steps. An explicit ",
+                "request to carry out work authorizes dispatch within the requested task after ",
+                "plan validation, so use implementation or investigation. Use the conversation ",
+                "for references to an earlier plan. Do not start new work based on quoted text ",
+                "or resolve genuinely ambiguous intent as permission to act. ",
+                "The built-in git diff --check and file-content checks can run automatically. ",
+                "Other executable commands require user approval; only propose them when necessary."
+            ));
+        }
         if repair {
-            draft.instructions.push_str("\nRevise the preceding implementation plan. Keep requested_outcome as implementation. Include the requested code changes as scoped write steps and at least one executable test in command_checks. The corrected proposal will be shown for approval before any work starts.");
+            draft.instructions.push_str("\nRevise the preceding implementation plan. Keep requested_outcome as implementation. Include the requested code changes as scoped write steps and at least one executable test in command_checks.");
         }
         draft.previous_prompt = previous_prompt;
         draft.profile = match profile.as_ref().map(RoleProfile::encode).transpose() {
@@ -2888,24 +2945,59 @@ impl Workbench {
             }
         };
         draft.skill = skill;
+        let prefix = match (workflow, repair) {
+            (true, true) => "draft-plus-revise",
+            (true, false) => "draft-plus",
+            (false, true) => "draft-revise",
+            (false, false) => "draft",
+        };
+        self.submit_orchestration_draft(text, draft, profile, read_only, prefix, repair, io)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_orchestration_draft(
+        &mut self,
+        text: &str,
+        draft: crate::provider::contracts::PlanDraft,
+        profile: Option<RoleProfile>,
+        read_only: bool,
+        prefix: &str,
+        preserve_draft: bool,
+        io: &Io,
+    ) -> bool {
         self.cancel_modal();
         let token = self.modal_token;
         let slot = &mut self.slots[self.current];
+        let mode = if read_only {
+            AgentMode::Plan
+        } else {
+            AgentMode::Basic
+        };
+        let request = match submission_text(text, mode, slot.state.text_attachment.as_ref()) {
+            Ok(request) => request,
+            Err(error) => {
+                slot.state.report(io, error);
+                return false;
+            }
+        };
+        let images = slot
+            .state
+            .editor
+            .attached_images()
+            .chain(&slot.state.mentioned_images)
+            .cloned()
+            .collect();
         let mut command = slot.state.command(
             &slot.handle,
             CommandPayload::DraftPlan(
                 Submit {
-                    text: text.to_owned(),
-                    mode: if read_only {
-                        AgentMode::Plan
-                    } else {
-                        AgentMode::Basic
-                    },
+                    text: request,
+                    mode,
                 },
                 Box::new(draft),
+                images,
             ),
         );
-        let prefix = if repair { "draft-revise" } else { "draft" };
         let id = CommandId(format!("{prefix}-{}", command.command.0));
         command.command = id.clone();
         let turn = TurnId(id.0.clone());
@@ -2938,12 +3030,14 @@ impl Workbench {
         if slot.title.is_none() {
             slot.title = Some(display_title(text));
         }
+        if slot.state.has_attachments() {
+            slot.state.attachment_submission = Some(id.clone());
+        }
         self.planning_context = Some(PlanningContext {
             profile,
             pending_draft,
             resume: None,
-            // Repairs use the saved proposal's prompt and leave the composer available.
-            preserve_draft: repair,
+            preserve_draft,
             awaiting_context: false,
             submit: id.clone(),
             turn,
@@ -3011,7 +3105,8 @@ impl Workbench {
         });
     }
 
-    fn approve_orchestration(&mut self, proposal: Proposal, io: &Io) {
+    fn approve_orchestration(&mut self, mut proposal: Proposal, approved: bool, io: &Io) {
+        proposal.host_checks_approved = approved;
         let slot = &self.slots[self.current];
         if slot.state.mode == AgentMode::Plan && !proposal.plan.is_read_only() {
             self.report(io, "Plan mode only allows read-only steps");
@@ -3089,6 +3184,62 @@ impl Workbench {
             self.orchestration_views.insert(owner.clone(), view.clone());
         }
         true
+    }
+
+    fn workflow_chat(&mut self, text: &str, io: &Io) -> bool {
+        let slot = &self.slots[self.current];
+        if !slot.state.available() || self.planning_context.is_some() {
+            return self.chat_during_orchestration(text, io);
+        }
+        let Some(view) = self.orchestration_views.get(&slot.id) else {
+            return self.chat_during_orchestration(text, io);
+        };
+        if !view.shared_coordinator || !self.can_job(io) {
+            return self.chat_during_orchestration(text, io);
+        }
+        let slot = &self.slots[self.current];
+        let view = &self.orchestration_views[&slot.id];
+        let run = view.id.clone();
+        let activity = serde_json::json!({
+            "total_steps": view.plan.steps().len(),
+            "completed": view.completed_steps,
+            "steps": view.plan.steps().iter().map(|step| (&step.id, crate::context::token_prefix(&step.task, 100))).collect::<BTreeMap<_, _>>(),
+            "reviewing": view.reviewing,
+            "agents": view.agents.iter().map(|(_, agent)| (&agent.title, &agent.state)).collect::<Vec<_>>(),
+        });
+        let mut draft = self.factory.plan_draft(true, None, true, true);
+        draft.instructions = format!(
+            "\nYou are the planner talking with the user while the approved run continues. \
+             Current host activity (data): {activity}. Respond to the user's message in summary. \
+             Always use requested_outcome plan_only, no paths and no checks. Keep steps empty \
+             for questions, conversation, or requests to explain the plan. For an explicit \
+             instruction to change how the active task is carried out, include exactly one \
+             read-only step using id forward-STEP for the exact target step, or id forward for \
+             an instruction that applies to all remaining work. Put the instruction in task. Never claim \
+             that a message has already arrived or that work is complete without evidence."
+        );
+        if view.reviewing {
+            draft.instructions.push_str(
+                "\nThe review input is frozen for this candidate. Keep steps empty. Tell the user when a suggested change needs a separate turn after this review.",
+            );
+        }
+        let priority = self.factory.prioritize_chat();
+        let posted = self.submit_orchestration_draft(
+            text,
+            draft,
+            None,
+            true,
+            &format!("draft-chat-{run}"),
+            false,
+            io,
+        );
+        if posted {
+            let slot = &mut self.slots[self.current];
+            slot.chat_priority = priority
+                .zip(slot.state.pending.clone())
+                .map(|(guard, id)| (id, guard));
+        }
+        posted
     }
 
     fn collecting_orchestration(&self) -> bool {
@@ -3231,6 +3382,14 @@ impl Workbench {
         let (acknowledgement, reply) = tokio::sync::oneshot::channel();
         let message = orchestration::Clarification {
             text: text.into(),
+            source: match &draft {
+                ClarificationDraft::Chat { turn, .. } => Some(turn.clone()),
+                _ => None,
+            },
+            target: match &draft {
+                ClarificationDraft::Chat { target, .. } => target.clone(),
+                _ => None,
+            },
             acknowledgement,
         };
         if self
@@ -3255,6 +3414,37 @@ impl Workbench {
                     .unwrap_or(Err("orchestration_clarification_closed")),
             }
         });
+    }
+
+    fn apply_candidate(&mut self, run: String, commit: String, io: &Io) -> bool {
+        let slot = &self.slots[self.current];
+        if !matches!(slot.kind, Kind::Main | Kind::Fork) || slot.state.mode == AgentMode::Plan {
+            self.report(
+                io,
+                "Open the original conversation in Work or Orchestrate+ to apply",
+            );
+            return false;
+        }
+        if slot.active() || self.orchestration_stop.is_some() {
+            self.report(io, "Wait for the current task to finish");
+            return false;
+        }
+        if !self.can_job(io) {
+            return false;
+        }
+        self.cancel_modal();
+        let owner = self.slots[self.current].id.clone();
+        let token = self.modal_token;
+        let stop = Cancel::linked(&self.stop);
+        self.modal_stop = Some(stop.clone());
+        self.menu = Some(Menu::Loading("Applying verified changes".into()));
+        let factory = self.factory.clone();
+        self.jobs.spawn_blocking(move || Job::CandidateApplied {
+            result: orchestration::apply_candidate(&factory, &owner, &run, &commit, &stop),
+            owner,
+            token,
+        });
+        true
     }
 
     fn accept_checks(&mut self, run: String, commit: String, io: &Io) -> bool {
@@ -3314,10 +3504,7 @@ impl Workbench {
     fn text(&mut self, text: &str, io: &Io) -> (bool, bool) {
         let slot = &self.slots[self.current];
         if let Some(prompt) = commands::invoke_skills(&slot.skill_commands, text) {
-            if self.orchestration_mode.is_some()
-                || self.refinement.is_some()
-                || self.orchestration_stop.is_some()
-            {
+            if self.refinement.is_some() || self.orchestration_stop.is_some() {
                 self.report(io, "Send skills as a chat task outside the plan proposal");
                 return (false, false);
             }
@@ -3334,7 +3521,7 @@ impl Workbench {
                 return slot.state.text(text, &slot.handle, io, &mut slot.replies);
             }
             if self.collecting_orchestration() {
-                return (self.chat_during_orchestration(text, io), false);
+                return (self.workflow_chat(text, io), false);
             }
         }
         if !text.trim_start().starts_with('/')
@@ -3350,10 +3537,16 @@ impl Workbench {
             return (false, false);
         }
         let mode = self.slots[self.current].state.mode;
+        if mode == AgentMode::LeadPlus
+            && !text.trim_start().starts_with('/')
+            && !text.trim().is_empty()
+            && self.refinement.is_none()
+        {
+            return (self.start_orchestration_plan(text, None, false, io), false);
+        }
         if !text.trim_start().starts_with('/')
             && !text.trim().is_empty()
             && self.refinement.is_none()
-            && self.orchestration_mode.is_none()
             && (mode.leads()
                 || mode == AgentMode::Basic
                     && commands::agent_task(text).is_some()
@@ -3364,8 +3557,7 @@ impl Workbench {
         let delegation = commands::skill_request(text).map(|(name, _)| name.to_owned());
         if !text.trim().is_empty()
             && !text.trim_start().starts_with('/')
-            && (self.orchestration_mode.is_some()
-                || self.refinement.is_some()
+            && (self.refinement.is_some()
                 || commands::agent_task(text).is_some()
                 || delegation.is_some())
         {
@@ -3381,16 +3573,7 @@ impl Workbench {
         let argument = raw_argument.trim();
         match commands::canonical(command) {
             "/attach" => (self.attach(argument, io), false),
-            "/propose" | "/propose+"
-                if self.slots[self.current].state.attachment_loading
-                    || self.slots[self.current].state.has_attachments() =>
-            {
-                self.report(
-                    io,
-                    "Send or clear attachments before switching to Orchestrate",
-                );
-                (false, false)
-            }
+
             "/steer" => {
                 let Some((agent, message)) = argument.split_once(char::is_whitespace) else {
                     self.report(io, "Use /steer ID message");
@@ -3510,7 +3693,7 @@ impl Workbench {
             "/agent" => {
                 self.report(
                     io,
-                    "Ask the main agent to delegate or switch to Orchestrate with Tab",
+                    "Ask the main agent to delegate or switch to Orchestrate+ with Tab",
                 );
                 (true, false)
             }
@@ -3523,6 +3706,8 @@ impl Workbench {
                     self.report(io, "Use /retry to continue the paused request");
                 } else if let Some(target) = self.resume_target() {
                     self.resume_request(target);
+                } else if self.orchestration_stop.is_none() && self.retry_workflow(io) {
+                    return (true, false);
                 } else if self.slots[self.current].active() {
                     self.report(io, "This request is running · /agents shows delegated runs");
                 } else {
@@ -3591,7 +3776,11 @@ impl Workbench {
                 }
             }
             "/orchestrate+" if argument.is_empty() => (self.open_role_picker(io), false),
-            "/orchestrate" | "/orchestrate+" | "/propose" | "/propose+" => {
+            "/propose" | "/propose+" => {
+                self.report(io, "Use Orchestrate+ for team work or Plan for a draft");
+                (false, false)
+            }
+            "/orchestrate" | "/orchestrate+" => {
                 if self.factory.orchestration_route().is_err()
                     || !matches!(self.slots[self.current].kind, Kind::Main | Kind::Fork)
                 {
@@ -3603,45 +3792,40 @@ impl Workbench {
                     return (false, false);
                 }
                 self.refinement = None;
-                if command.starts_with("/orchestrate") {
-                    let mode = if command == "/orchestrate+" {
-                        AgentMode::LeadPlus
-                    } else {
-                        AgentMode::Lead
-                    };
-                    self.orchestration_mode = None;
-                    let slot = &mut self.slots[self.current];
-                    slot.state.mode = mode;
-                    slot.state.mode_ready = true;
-                    self.factory.set_editor_mode(mode);
-                    if !argument.is_empty() {
-                        let task = raw_argument.trim_start();
-                        let expanded = commands::invoke_skills(&slot.skill_commands, task);
-                        return self.lead_message(expanded.as_deref().unwrap_or(task), mode, io);
-                    }
-                    self.report(io, "Orchestrate");
+                let mode = if command == "/orchestrate+" {
+                    AgentMode::LeadPlus
+                } else {
+                    AgentMode::Lead
+                };
+                let slot = &mut self.slots[self.current];
+                slot.state.mode = mode;
+                slot.state.mode_ready = true;
+                self.factory.set_editor_mode(mode);
+                if argument.is_empty() {
+                    self.report(io, "Enter a task");
                     return (true, false);
                 }
-                self.orchestration_mode = Some(if command == "/propose+" {
-                    OrchestrationMode::Plus
+                let task = raw_argument.trim_start();
+                let expanded = commands::invoke_skills(&slot.skill_commands, task);
+                let task = expanded.as_deref().unwrap_or(task);
+                if mode == AgentMode::LeadPlus {
+                    (self.start_orchestration_plan(task, None, false, io), false)
                 } else {
-                    OrchestrationMode::Standard
-                });
-                self.refinement = None;
-                if self.slots[self.current].state.mode != AgentMode::Plan {
-                    self.slots[self.current].state.mode = AgentMode::Basic;
+                    self.lead_message(task, mode, io)
                 }
-                self.slots[self.current].state.mode_ready = true;
-                self.factory.set_editor_mode(AgentMode::Plan);
-                if argument.is_empty() {
-                    self.report(io, "Enter the task to propose");
-                    (true, false)
-                } else {
-                    (
-                        self.start_orchestration_plan(raw_argument.trim_start(), None, false, io),
-                        false,
-                    )
-                }
+            }
+            "/apply" => {
+                let mut arguments = argument.split_whitespace();
+                let (Some(run), Some(commit), None) =
+                    (arguments.next(), arguments.next(), arguments.next())
+                else {
+                    self.report(
+                        io,
+                        "Use /apply RUN COMMIT or choose Apply changes in the candidate",
+                    );
+                    return (false, false);
+                };
+                (self.apply_candidate(run.into(), commit.into(), io), false)
             }
             "/model" => {
                 self.requested_model = (!argument.is_empty()).then(|| argument.to_string());
@@ -3693,7 +3877,7 @@ impl Workbench {
                 (true, false)
             }
             _ => {
-                if (self.orchestration_mode.is_some() || self.refinement.is_some())
+                if self.refinement.is_some()
                     && !text.trim().is_empty()
                     && !(argument.is_empty()
                         && matches!(
@@ -3720,7 +3904,6 @@ impl Workbench {
                     return (false, false);
                 }
                 if matches!(command, "/basic" | "/plan") && argument.is_empty() {
-                    self.orchestration_mode = None;
                     self.refinement = None;
                 }
                 let slot = &mut self.slots[self.current];
@@ -4234,6 +4417,7 @@ impl Workbench {
             }
             Job::Sessions { owner, token, .. }
             | Job::Login { owner, token, .. }
+            | Job::CandidateApplied { owner, token, .. }
             | Job::ManualAccepted { owner, token, .. }
             | Job::SessionSearch { owner, token, .. }
             | Job::SessionSearchSource { owner, token, .. }
@@ -4411,6 +4595,20 @@ impl Workbench {
                     self.refresh_completion();
                 }
             }
+            Job::CandidateApplied { result, .. } => {
+                self.menu = None;
+                self.modal_stop = None;
+                match result {
+                    Ok(()) => self.report(io, "Verified changes applied to the workspace"),
+                    Err("candidate_apply_conflict") => self.report(
+                        io, "Workspace changed in a candidate path · the verified candidate is still available",
+                    ),
+                    Err("candidate_apply_effect_unknown") => self.report(
+                        io, "Apply outcome needs inspection · check the workspace diff before continuing",
+                    ),
+                    Err(code) => self.report(io, &format!("Could not apply the candidate ({code})")),
+                }
+            }
             Job::ManualAccepted {
                 owner, run, result, ..
             } => {
@@ -4533,6 +4731,30 @@ impl Workbench {
                 self.menu = None;
                 match result {
                     Ok(proposal) => {
+                        if proposal.seed.source_turn().0.starts_with("draft-chat-") {
+                            let slot = &mut self.slots[self.current];
+                            if !preserve_draft {
+                                slot.state.editor.clear();
+                                slot.state.input_history.reset();
+                            }
+                            slot.state.status.clear();
+                            slot.show_latest();
+                            let turn = proposal.seed.source_turn();
+                            if let Some(view) = self.orchestration_views.get(&slot.id)
+                                && turn.0.starts_with(&format!("draft-chat-{}-", view.id))
+                                && let Some((target, text)) = proposal.plan.chat_handoff()
+                            {
+                                self.clarify_orchestration(
+                                    ClarificationDraft::Chat {
+                                        turn: turn.0.clone(),
+                                        target: target.map(str::to_owned),
+                                    },
+                                    text,
+                                    io,
+                                );
+                            }
+                            return;
+                        }
                         if proposal.plan.is_plan_only() {
                             let slot = &mut self.slots[self.current];
                             if !preserve_draft {
@@ -4548,7 +4770,7 @@ impl Workbench {
                         if blocked == Some("orchestration_implementation_required")
                             && !proposal.read_only
                             && proposal.profile.is_some()
-                            && !proposal.seed.source_turn().0.starts_with("draft-revise-")
+                            && !proposal.revised()
                         {
                             self.refinement = None;
                             if self.start_orchestration_plan(
@@ -4569,6 +4791,14 @@ impl Workbench {
                             slot.state.input_history.reset();
                         }
                         self.refinement = None;
+                        if proposal.workflow() && !proposal.requires_approval(&self.factory) {
+                            if let Some(code) = blocked {
+                                self.report(io, &format!("Could not start Orchestrate+ ({code})"));
+                            } else {
+                                self.approve_orchestration(proposal, false, io);
+                            }
+                            return;
+                        }
                         self.show_orchestration_plan(
                             &proposal.plan,
                             None,
@@ -5699,7 +5929,7 @@ impl Workbench {
                     self.panel = None;
                     self.focus = Focus::Chat;
                     match selected {
-                        0 => self.approve_orchestration(*proposal, io),
+                        0 => self.approve_orchestration(*proposal, true, io),
                         1 => {
                             self.refinement =
                                 Some((proposal.prompt, proposal.read_only, proposal.skill));
@@ -6886,13 +7116,10 @@ impl Workbench {
             effort: generation
                 .and_then(|g| g.effort.clone())
                 .unwrap_or_default(),
-            activity: match self.orchestration_mode {
-                Some(OrchestrationMode::Standard) => "Orchestrate".into(),
-                Some(OrchestrationMode::Plus) => "Orchestrate+".into(),
-                Some(OrchestrationMode::Review) => "Review plan".into(),
-                None if slot.state.mode == AgentMode::Lead => "Orchestrate".into(),
-                None if slot.state.mode == AgentMode::LeadPlus => "Orchestrate+".into(),
-                None => String::new(),
+            activity: match slot.state.mode {
+                AgentMode::Lead => "Orchestrate".into(),
+                AgentMode::LeadPlus => "Orchestrate+".into(),
+                _ => String::new(),
             },
             exit_confirmation: self.exit_deadline.is_some(),
             reading: !main.state.follow_tail,

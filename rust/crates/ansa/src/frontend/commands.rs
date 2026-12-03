@@ -98,8 +98,8 @@ const COMMANDS: &[Command] = &[
         description: "Show or set the context compaction percentage",
     },
     Command {
-        name: "/orchestrate",
-        description: "Work with a lead agent that can delegate tasks",
+        name: "/apply",
+        description: "Apply verified candidate changes: /apply RUN COMMIT",
     },
     Command {
         name: "/orchestrate+",

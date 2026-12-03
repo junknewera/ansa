@@ -131,6 +131,10 @@ pub(crate) struct CommandCheck {
     pub argv: Vec<String>,
 }
 
+pub(crate) fn native_diff_check(argv: &[String]) -> bool {
+    argv == ["git", "diff", "--check"]
+}
+
 /// Immutable, validated description of the tasks offered to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan(Proposal);
@@ -291,6 +295,12 @@ impl Plan {
         &self.0.command_checks
     }
 
+    pub(crate) fn requires_host_approval(&self) -> bool {
+        self.command_checks()
+            .iter()
+            .any(|check| !native_diff_check(&check.argv))
+    }
+
     pub(crate) fn manual_checks(&self) -> &[String] {
         &self.0.manual_checks
     }
@@ -301,6 +311,20 @@ impl Plan {
 
     pub(crate) fn is_plan_only(&self) -> bool {
         self.0.requested_outcome == Some(RequestedOutcome::PlanOnly)
+    }
+
+    pub(crate) fn chat_handoff(&self) -> Option<(Option<&str>, &str)> {
+        let [step] = self.steps() else { return None };
+        if !self.is_plan_only() {
+            return None;
+        }
+        if step.id == "forward" {
+            Some((None, &step.task))
+        } else {
+            step.id
+                .strip_prefix("forward-")
+                .map(|id| (Some(id), step.task.as_str()))
+        }
     }
 
     pub(crate) fn execution_ready(&self) -> Result<()> {

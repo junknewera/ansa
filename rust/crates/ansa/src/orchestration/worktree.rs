@@ -391,6 +391,181 @@ impl Worktree {
         })
     }
 
+    /// Apply only the reviewed delta against the snapshot of the user's files.
+    /// The Git index and refs of the destination are outside this operation.
+    pub(crate) fn apply_candidate(
+        &self,
+        root: &Path,
+        frozen: &Frozen,
+        stop: &Cancel,
+        dispatch: Option<impl FnOnce(&[u8]) -> Result<()>>,
+    ) -> Result<()> {
+        let storage = self.path.parent().ok_or("worktree_storage")?;
+        let directory = local_fs::private_directory(storage).map_err(|_| "worktree_storage")?;
+        let commit = frozen.commit.as_bytes();
+        let read = |name| local::read(&directory, name, 128).map_err(|_| "candidate_apply_storage");
+        if let Some(done) = read("applied-candidate")? {
+            return if done == commit {
+                Ok(())
+            } else {
+                Err("candidate_apply_identity")
+            };
+        }
+        let pending = read("apply-intent")?;
+        if pending.as_deref().is_some_and(|id| id != commit) {
+            return Err("candidate_apply_identity");
+        }
+        let states = || -> Result<(bool, bool)> {
+            let mut before = true;
+            let mut after = true;
+            for path in &frozen.paths {
+                stop.check()?;
+                let original = self.tree_entry(&self.baseline, path, stop)?;
+                let expected = self.tree_entry(&frozen.commit, path, stop)?;
+                let actual = self.workspace_entry(root, path, stop)?;
+                before &= actual == original;
+                after &= actual == expected;
+            }
+            Ok((before, after))
+        };
+        let (before, after) = states()?;
+        if !before && !after {
+            return Err(if pending.is_some() {
+                "candidate_apply_effect_unknown"
+            } else {
+                "candidate_apply_conflict"
+            });
+        }
+        if before && !after {
+            let dispatch = dispatch.ok_or("candidate_apply_failed")?;
+            let patch = command(
+                &self.path,
+                &[
+                    "diff",
+                    "--binary",
+                    "--full-index",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    &self.baseline,
+                    &frozen.commit,
+                    "--",
+                ],
+                None,
+                stop,
+            )?;
+            input_command(&patch, |input| {
+                command(
+                    root,
+                    &["apply", "--no-index", "--check", "--whitespace=nowarn", "-"],
+                    Some(input),
+                    stop,
+                )
+            })
+            .map_err(|_| "candidate_apply_conflict")?;
+            if !states()?.0 {
+                return Err("candidate_apply_conflict");
+            }
+            local::publish_recovered(&directory, "apply-intent", commit)
+                .map_err(|_| "candidate_apply_storage")?;
+            let result = dispatch(&patch);
+            if result == Err("candidate_apply_effect_unknown") {
+                return result;
+            }
+            let (still_before, now_after) =
+                states().map_err(|_| "candidate_apply_effect_unknown")?;
+            if !now_after {
+                return if still_before && result.is_err() {
+                    Err("candidate_apply_failed")
+                } else {
+                    Err("candidate_apply_effect_unknown")
+                };
+            }
+        }
+        for path in &frozen.paths {
+            let (entry, file) = inspect_input(root, path)?;
+            if let Some(file) = file {
+                file.sync_all()
+                    .map_err(|_| "candidate_apply_effect_unknown")?;
+            }
+            for parent in root.join(entry.relative).ancestors().skip(1) {
+                if !parent.starts_with(root) {
+                    break;
+                }
+                match local_fs::open_nofollow(parent, local::read_flags()) {
+                    Ok(dir) => dir
+                        .sync_all()
+                        .map_err(|_| "candidate_apply_effect_unknown")?,
+                    Err(error) if error.kind() == ErrorKind::NotFound => (),
+                    Err(_) => return Err("candidate_apply_effect_unknown"),
+                }
+            }
+        }
+        local::publish_recovered(&directory, "applied-candidate", commit)
+            .map_err(|_| "candidate_apply_effect_unknown")
+    }
+
+    fn tree_entry(&self, commit: &str, path: &str, stop: &Cancel) -> Result<Option<String>> {
+        let pathspec = format!(":(literal){path}");
+        let bytes = command(
+            &self.path,
+            &["ls-tree", "-z", commit, "--", &pathspec],
+            None,
+            stop,
+        )?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let record = bytes.strip_suffix(&[0]).ok_or("candidate_apply_identity")?;
+        let tab = record
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .ok_or("candidate_apply_identity")?;
+        let (entry, name) = record.split_at(tab);
+        if &name[1..] != path.as_bytes() {
+            return Err("candidate_apply_identity");
+        }
+        let entry = std::str::from_utf8(entry).map_err(|_| "candidate_apply_identity")?;
+        let (mode, rest) = entry.split_once(' ').ok_or("candidate_apply_identity")?;
+        let (kind, digest) = rest.split_once(' ').ok_or("candidate_apply_identity")?;
+        if kind == "tree" {
+            return Ok(None);
+        }
+        if kind != "blob"
+            || !matches!(mode, "100644" | "100755" | "120000")
+            || !valid_object(digest)
+        {
+            return Err("candidate_apply_identity");
+        }
+        Ok(Some(entry.into()))
+    }
+
+    fn workspace_entry(&self, root: &Path, path: &str, stop: &Cancel) -> Result<Option<String>> {
+        let (entry, file) = inspect_input(root, path).map_err(|_| "candidate_apply_conflict")?;
+        let hash = |input| {
+            command(
+                &self.path,
+                &["hash-object", "--no-filters", "--stdin"],
+                Some(input),
+                stop,
+            )
+        };
+        let (mode, digest) = if let Some(target) = entry.link {
+            (
+                "120000",
+                object_id(input_command(target.as_os_str().as_bytes(), hash)?)?,
+            )
+        } else if let Some(file) = file {
+            let mode = if entry.executable { "100755" } else { "100644" };
+            (mode, object_id(hash(file)?)?)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(format!("{mode} blob {digest}")))
+    }
+
     pub fn local_branch(&self, frozen: &Frozen, stop: &Cancel) -> Result<()> {
         if self.whitespace_finding(frozen, stop)?.is_some() {
             return Err("candidate_diff_check");
@@ -1302,5 +1477,35 @@ mod tests {
             b"agent edit\n"
         );
         assert_eq!(git(&repo, &["status", "--short"]), before);
+
+        let apply = |patch: &[u8]| {
+            input_command(patch, |input| {
+                command(&repo, &["apply", "--no-index", "-"], Some(input), &stop)
+            })
+            .map(|_| ())
+        };
+        fs::write(repo.join("report"), "concurrent user edit\n").unwrap();
+        assert_eq!(
+            worktree.apply_candidate(&repo, &frozen, &stop, Some(apply)),
+            Err("candidate_apply_conflict")
+        );
+        assert_eq!(
+            fs::read(repo.join("report")).unwrap(),
+            b"concurrent user edit\n"
+        );
+        assert!(!storage.join("apply-intent").exists());
+
+        fs::write(repo.join("report"), "working edit\n").unwrap();
+        worktree
+            .apply_candidate(&repo, &frozen, &stop, Some(apply))
+            .unwrap();
+        assert_eq!(fs::read(repo.join("report")).unwrap(), b"agent edit\n");
+        assert_eq!(git(&repo, &["show", ":report"]), b"staged edit\n");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+        fs::write(repo.join("report"), "new user edit\n").unwrap();
+        worktree
+            .apply_candidate(&repo, &frozen, &stop, Some(apply))
+            .unwrap();
+        assert_eq!(fs::read(repo.join("report")).unwrap(), b"new user edit\n");
     }
 }

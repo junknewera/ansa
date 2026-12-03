@@ -256,6 +256,13 @@ impl Workbench {
                         ));
                     }
                 }
+                if review.owner == slot.id && review.manual.is_none() {
+                    review_entries.push(result_entry(
+                        "Apply changes".into(),
+                        Some(format!("apply:{}", review.run)),
+                        None,
+                    ));
+                }
                 entries.splice(index..index, review_entries);
             }
         }
@@ -276,7 +283,7 @@ impl Workbench {
                     None,
                 ));
             }
-            if collecting {
+            if collecting && !view.shared_coordinator {
                 entries.push(result_entry(
                     "Clarify plan".into(),
                     Some(format!("clarify:{}", view.id)),
@@ -322,6 +329,13 @@ impl Workbench {
                     agent: Some(Arc::new(agent)),
                 }),
         );
+        if let Some(reason) = view.and_then(|view| view.clarification_rejection.as_ref()) {
+            entries.push(result_entry(
+                format!("Clarification could not be applied · {reason}"),
+                None,
+                None,
+            ));
+        }
         if let Some(text) = self.paused_orchestration_notice() {
             entries.push(Entry {
                 role: "tool_warning".into(),
@@ -538,6 +552,12 @@ impl Workbench {
             {
                 self.navigation_editor.clear();
                 self.menu = Some(Menu::Clarify { run: run.into() });
+            }
+        } else if let Some(run) = key.strip_prefix("apply:") {
+            if let Some(candidate) = slot.candidate_reviews.iter().find(|candidate| {
+                candidate.run == run && candidate.owner == slot.id && candidate.manual.is_none()
+            }) {
+                self.apply_candidate(candidate.run.clone(), candidate.commit.clone(), io);
             }
         } else if let Some(run) = key.strip_prefix("checks:") {
             if let Some(candidate) = slot.candidate_reviews.iter().find(|candidate| {

@@ -169,7 +169,7 @@ pub enum CommandPayload {
     /// Native-only synthesis input from the coordinator. Frontend wire
     /// decoders accept ordinary Submit and never construct this variant.
     Handoff(Submit),
-    DraftPlan(Submit, Box<PlanDraft>),
+    DraftPlan(Submit, Box<PlanDraft>, Vec<image::ImageInput>),
     Steer(Steer),
     SetGeneration(GenerationSelection),
     GetContext,
@@ -308,11 +308,16 @@ pub fn validate_command(command: &RuntimeCommand) -> Result<(), &'static str> {
         | CommandPayload::SubmitImages(submit, _)
         | CommandPayload::SubmitWithRoles(submit, _, _)
         | CommandPayload::Handoff(submit)
-        | CommandPayload::DraftPlan(submit, _) => {
+        | CommandPayload::DraftPlan(submit, _, _) => {
             if submit.text.is_empty() || !Json::text_fits_frame(&submit.text) {
                 return Err("submit_size");
             }
             if let CommandPayload::SubmitImages(_, images) = &command.payload {
+                image::validate_images(images)?;
+            }
+            if let CommandPayload::DraftPlan(_, _, images) = &command.payload
+                && !images.is_empty()
+            {
                 image::validate_images(images)?;
             }
             if let CommandPayload::SubmitWithRoles(_, images, profile) = &command.payload {

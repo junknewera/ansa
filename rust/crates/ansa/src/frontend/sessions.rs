@@ -671,7 +671,7 @@ impl Factory {
         stop: &Cancel,
     ) -> Result<crate::orchestration::plan::Plan> {
         self.check_orchestration_context(&source)?;
-        let draft = self.plan_draft(read_only, skill, false);
+        let draft = self.plan_draft(read_only, skill, false, false);
         let mut epoch = source.epoch;
         epoch.instructions.push_str(&draft.instructions);
         let format = draft.format;
@@ -704,6 +704,7 @@ impl Factory {
         read_only: bool,
         skill: Option<&str>,
         plus: bool,
+        workflow: bool,
     ) -> crate::provider::contracts::PlanDraft {
         use crate::provider::structured::FinalFormat;
         #[cfg(feature = "orchestration-pilot")]
@@ -733,16 +734,18 @@ impl Factory {
             "leading slash, ./, .., or duplicates. For unscoped reads use an empty paths array. ",
             "Dependencies reference step IDs. For every write plan provide concrete ",
             "checks as path and substring assertions against the final checkout. Leave manual_checks empty for ",
-            "read-only investigations and describe any actions recommended after the report in acceptance. ",
-            "The user must approve the plan before execution. "
+            "read-only investigations and describe any actions recommended after the report in acceptance. "
         ));
+        if !workflow {
+            instructions.push_str("The user must approve the plan before execution. ");
+        }
         if format.has_command_checks() {
             instructions.push_str("List targeted executable checks for the changed behavior in command_checks using argv arrays. Each command starts in its own fresh snapshot, without Git metadata or artifacts built by previous commands. Use the repository's configured toolchain and include each check's build prerequisites in that same command or script. ANSA checks the Git diff itself. Put human interaction needed after implementation in manual_checks.");
         } else {
             instructions.push_str("Put verification requiring human interaction in manual_checks for the finished candidate.");
         }
         if format.has_read_folder() {
-            instructions.push_str("\nFor a read-only investigation targeting a directory explicitly named in the request, set read_folder to the exact path spelling from the user message. Its resolved path will be shown before approval. Interpret all step paths relative to that folder and keep the steps about that folder. Use null for the current workspace or any plan involving writes. Do not infer or broaden the folder from other instructions. When revising a proposed plan, retain the user’s previously named folder if the latest clarification does not change it.");
+            instructions.push_str("\nFor a read-only investigation targeting a directory explicitly named in the request, set read_folder to the exact path spelling from the user message. Its resolved path is validated before execution. Interpret all step paths relative to that folder and keep the steps about that folder. Use null for the current workspace or any plan involving writes. Do not infer or broaden the folder from other instructions. When revising a proposed plan, retain the user’s previously named folder if the latest clarification does not change it.");
         }
         if format == FinalFormat::OrchestrationPlanWithPresentation {
             instructions.push_str(concat!(
@@ -758,7 +761,7 @@ impl Factory {
                 "An unrestricted workspace read helper can use git_snapshot for branch, HEAD, status and recent commits. ",
                 "Scoped readers only have file tools. Put executable tests in command_checks, not in read steps."
             ));
-            instructions.push_str(" Orchestrate+ runs approved steps sequentially and reviews the final candidate itself. Keep write scopes specific and include a separate review task only when explicitly requested.");
+            instructions.push_str(" Orchestrate+ executes approved steps subject to dependencies and reviews the final candidate itself. Keep write scopes specific and include a separate review task only when explicitly requested.");
         }
         if read_only {
             instructions

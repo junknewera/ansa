@@ -62,6 +62,10 @@ pub(crate) struct RunContext {
     pub handoff_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub conversation_plan: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_coordinator: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_checks_approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plus_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +177,10 @@ enum Event {
     },
     Clarification {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     CoordinatorDecision {
         through: usize,
@@ -181,6 +189,7 @@ enum Event {
     PlusStarted {
         step: String,
     },
+    PlusReviewStarted,
     PlusResult {
         step: String,
         session: String,
@@ -212,13 +221,18 @@ struct State {
     expired: bool,
     unresolved: bool,
     clarifications: Vec<String>,
+    clarification_sources: BTreeMap<String, usize>,
+    clarification_targets: Vec<Option<String>>,
+    decision_targets: Vec<Option<String>>,
+    clarification_rejection: Option<String>,
     decisions: Vec<ChildResult>,
     clarified: usize,
     children: BTreeMap<String, Child>,
     plus: bool,
-    plus_active: Option<String>,
-    plus_decision_start: usize,
-    plus_stop: Option<(String, ChildResult)>,
+    shared_coordinator: bool,
+    plus_review_started: bool,
+    plus_active: BTreeMap<String, usize>,
+    plus_stop: Option<(String, String, ChildResult)>,
     plus_results: BTreeMap<String, (String, ChildResult, Option<ChildToolEvidence>)>,
     plus_replan: Option<ChildResult>,
 }
@@ -249,23 +263,44 @@ impl State {
         if let Some(profile) = profile {
             RoleProfile::decode(&Json::parse(profile)?)?;
         }
+        let shared_coordinator = header
+            .context
+            .as_ref()
+            .is_some_and(|context| context.shared_coordinator);
+        if shared_coordinator
+            && (profile.is_none()
+                || plan.execution_ready().is_err()
+                || (plan.requires_host_approval()
+                    && !header
+                        .context
+                        .as_ref()
+                        .is_some_and(|context| context.host_checks_approved)))
+        {
+            return Err("run_configuration");
+        }
         Ok(Self {
             plan,
             digest,
             budget,
             last_post: budget.started_at,
             posts: 0,
-            approved: false,
+            // A workflow header is created only for an accepted, executable user request.
+            approved: shared_coordinator,
             cancelled: false,
             expired: false,
             unresolved: false,
             clarifications: Vec::new(),
+            clarification_sources: BTreeMap::new(),
+            clarification_targets: Vec::new(),
+            decision_targets: Vec::new(),
+            clarification_rejection: None,
             decisions: Vec::new(),
             clarified: 0,
             children: BTreeMap::new(),
             plus: profile.is_some(),
-            plus_active: None,
-            plus_decision_start: 0,
+            shared_coordinator,
+            plus_review_started: false,
+            plus_active: BTreeMap::new(),
             plus_stop: None,
             plus_results: BTreeMap::new(),
             plus_replan: None,
@@ -440,12 +475,37 @@ impl State {
                 self.budget.deadline = *deadline;
                 self.expired = false;
             }
-            Event::Clarification { text } => {
+            Event::Clarification {
+                text,
+                source,
+                target,
+            } => {
                 self.can_dispatch()?;
+                if self.plus_review_started {
+                    return Err("orchestration_review_started");
+                }
                 if text.trim().is_empty() || self.clarifications.len() >= 64 {
                     return Err("run_clarification");
                 }
+                if target.as_ref().is_some_and(|id| {
+                    !self.shared_coordinator
+                        || self.plus_results.contains_key(id)
+                        || !self.plan.steps().iter().any(|step| &step.id == id)
+                }) {
+                    return Err("run_clarification_target");
+                }
+                if let Some(source) = source {
+                    if !self.shared_coordinator
+                        || !valid_id(source)
+                        || self.clarification_sources.contains_key(source)
+                    {
+                        return Err("run_clarification");
+                    }
+                    self.clarification_sources
+                        .insert(source.clone(), self.clarifications.len());
+                }
                 self.clarifications.push(text.clone());
+                self.clarification_targets.push(target.clone());
             }
             Event::CoordinatorDecision { through, result } => {
                 self.can_dispatch()?;
@@ -453,24 +513,51 @@ impl State {
                     return Err("run_clarification");
                 }
                 result.validate()?;
+                if self.shared_coordinator && *through != self.clarified + 1 {
+                    return Err("run_clarification");
+                }
+                let target = self.clarification_targets[self.clarified].clone();
                 self.clarified = *through;
-                self.decisions.push(result.clone());
+                if self.shared_coordinator && result.status != ChildStatus::Completed {
+                    self.clarification_rejection = Some(result.summary.clone());
+                } else {
+                    self.clarification_rejection = None;
+                    self.decisions.push(result.clone());
+                    self.decision_targets.push(target);
+                }
+            }
+            Event::PlusReviewStarted => {
+                self.can_dispatch()?;
+                if !self.shared_coordinator
+                    || self.plus_review_started
+                    || !self.plus_active.is_empty()
+                    || self.clarified != self.clarifications.len()
+                    || self.plus_results.len() != self.plan.steps().len()
+                {
+                    return Err("run_plus_review");
+                }
+                self.plus_review_started = true;
             }
             Event::PlusStarted { step } => {
                 self.can_dispatch()?;
+                let ready = self.plan.ready(&self.progress())?;
+                let next = ready.iter().find(|task| task.id == *step);
                 if !self.plus
-                    || self.plus_active.is_some()
+                    || self.plus_active.contains_key(step)
                     || self.clarified != self.clarifications.len()
-                    || !self
-                        .plan
-                        .ready(&self.progress())?
-                        .iter()
-                        .any(|task| task.id == *step)
+                    || next.is_none()
+                    || (!self.plus_active.is_empty()
+                        && (!self.shared_coordinator
+                            || self.plus_active.len() >= 2
+                            || !next.is_some_and(|task| task.access == Access::Read)
+                            || !ready
+                                .iter()
+                                .filter(|task| self.plus_active.contains_key(&task.id))
+                                .all(|task| task.access == Access::Read)))
                 {
                     return Err("run_plus_step");
                 }
-                self.plus_decision_start = self.decisions.len();
-                self.plus_active = Some(step.clone());
+                self.plus_active.insert(step.clone(), self.decisions.len());
             }
             Event::PlusResult {
                 step,
@@ -482,7 +569,7 @@ impl State {
             } => {
                 self.can_dispatch()?;
                 if !self.plus
-                    || self.plus_active.as_ref() != Some(step)
+                    || !self.plus_active.contains_key(step)
                     || result.status != ChildStatus::Completed
                     || result.findings.is_empty()
                     || !valid_id(session)
@@ -513,7 +600,7 @@ impl State {
                     step.clone(),
                     (session.clone(), result.clone(), tool_evidence.clone()),
                 );
-                self.plus_active = None;
+                self.plus_active.remove(step);
             }
             Event::PlusStopped {
                 step,
@@ -522,7 +609,7 @@ impl State {
             } => {
                 self.can_dispatch()?;
                 report.validate()?;
-                if self.plus_active.as_ref() != Some(step)
+                if !self.plus_active.contains_key(step)
                     || report.status == ChildStatus::Completed
                     || !matches!(
                         phase.as_str(),
@@ -531,7 +618,7 @@ impl State {
                 {
                     return Err("run_plus_stop");
                 }
-                self.plus_stop = Some((phase.clone(), report.clone()));
+                self.plus_stop = Some((step.clone(), phase.clone(), report.clone()));
                 self.cancelled = true;
             }
             Event::Cancelled if !self.cancelled => self.cancelled = true,
@@ -713,8 +800,54 @@ impl Run {
     pub(crate) fn deadline(&self) -> u64 {
         self.state.budget.deadline
     }
+    #[cfg(test)]
     pub(crate) fn clarify(&mut self, text: String) -> Result<()> {
-        self.commit(Event::Clarification { text })
+        self.clarify_from(text, None, None)
+    }
+
+    pub(crate) fn clarify_from(
+        &mut self,
+        text: String,
+        source: Option<String>,
+        target: Option<String>,
+    ) -> Result<()> {
+        if let Some(index) = source
+            .as_ref()
+            .and_then(|id| self.state.clarification_sources.get(id))
+        {
+            return if self.state.clarifications.get(*index) == Some(&text)
+                && self.state.clarification_targets.get(*index) == Some(&target)
+            {
+                Ok(())
+            } else {
+                Err("run_clarification")
+            };
+        }
+        self.commit(Event::Clarification {
+            text,
+            source,
+            target,
+        })
+    }
+
+    pub(crate) fn next_clarification_target(&self) -> Option<&str> {
+        self.state
+            .clarification_targets
+            .get(self.state.clarified)
+            .and_then(Option::as_deref)
+    }
+
+    pub(crate) fn guidance(&self, step: &str, range: std::ops::Range<usize>) -> Vec<ChildResult> {
+        self.state.decisions[range.clone()]
+            .iter()
+            .zip(&self.state.decision_targets[range])
+            .filter(|(_, target)| target.as_deref().is_none_or(|target| target == step))
+            .map(|(decision, _)| decision.clone())
+            .collect()
+    }
+
+    pub(crate) fn clarification_rejection(&self) -> Option<&str> {
+        self.state.clarification_rejection.as_deref()
     }
     pub(crate) fn pending_clarifications(&self) -> &[String] {
         &self.state.clarifications[self.state.clarified..]
@@ -724,7 +857,11 @@ impl Run {
     }
     pub(crate) fn record_decision(&mut self, result: ChildResult) -> Result<()> {
         self.commit(Event::CoordinatorDecision {
-            through: self.state.clarifications.len(),
+            through: if self.state.shared_coordinator {
+                self.state.clarified + 1
+            } else {
+                self.state.clarifications.len()
+            },
             result,
         })
     }
@@ -747,16 +884,31 @@ impl Run {
             .map(|(step, (session, _, _))| (step.as_str(), session.as_str()))
     }
 
-    pub(crate) fn active_plus_task(&self) -> Option<&str> {
-        self.state.plus_active.as_deref()
+    pub(crate) fn active_plus_tasks(&self) -> impl Iterator<Item = &str> {
+        self.state.plus_active.keys().map(String::as_str)
     }
 
     /// Replaying PlusStarted recovers the immutable input to an already-started step.
-    pub(crate) fn plus_decision_start(&self) -> usize {
-        self.state.plus_decision_start
+    pub(crate) fn plus_decision_start(&self, step: &str) -> Result<usize> {
+        self.state
+            .plus_active
+            .get(step)
+            .copied()
+            .ok_or("run_plus_step")
     }
     pub(crate) fn plus_replan(&self) -> Option<&ChildResult> {
         self.state.plus_replan.as_ref()
+    }
+
+    pub(crate) fn begin_plus_review(&mut self) -> Result<()> {
+        if self.state.shared_coordinator && !self.state.plus_review_started {
+            self.commit(Event::PlusReviewStarted)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plus_review_started(&self) -> bool {
+        self.state.plus_review_started
     }
 
     pub(crate) fn begin_plus_task(&mut self, step: String) -> Result<()> {
@@ -1126,8 +1278,8 @@ impl Run {
     }
 
     pub(crate) fn stopped_report(&self) -> Option<(&str, &str, &ChildResult)> {
-        let (phase, report) = self.state.plus_stop.as_ref()?;
-        Some((self.state.plus_active.as_deref()?, phase, report))
+        let (step, phase, report) = self.state.plus_stop.as_ref()?;
+        Some((step, phase, report))
     }
 
     pub fn cancel(&mut self) -> Result<()> {
@@ -1210,6 +1362,8 @@ fn plus_reopen_preserves_completed_effects_active_task_and_saved_clarification()
         model_window: None,
         handoff_tokens: None,
         conversation_plan: false,
+        shared_coordinator: false,
+        host_checks_approved: false,
         plus_profile: Some(r#"{"version":1,"strong":{"model":"strong","effort":"high"},"medium":{"model":"medium","effort":null},"weak":{"model":"weak","effort":null}}"#.into()),
         check_timeout_ms: None,
     };
@@ -1279,7 +1433,7 @@ fn plus_reopen_preserves_completed_effects_active_task_and_saved_clarification()
     assert_eq!(run.deadline(), 400);
     assert!(run.check_continuation(201).is_ok());
     run.continue_run(&[]).unwrap();
-    assert_eq!(run.active_plus_task(), Some("two"));
+    assert_eq!(run.active_plus_tasks().collect::<Vec<_>>(), ["two"]);
     assert_eq!(
         run.ready()
             .unwrap()
@@ -1291,7 +1445,7 @@ fn plus_reopen_preserves_completed_effects_active_task_and_saved_clarification()
     assert_eq!(run.result("one"), Some(&completed));
     assert_eq!(run.recorded_tool_evidence("one"), Some(&no_tools));
     assert_eq!(run.plus_replan(), Some(&replan));
-    assert_eq!(run.plus_decision_start(), 0);
+    assert_eq!(run.plus_decision_start("two"), Ok(0));
     assert_eq!(run.decisions(), std::slice::from_ref(&completed));
     assert_eq!(run.pending_clarifications(), &["Keep both examples"]);
     assert!(
@@ -1354,4 +1508,92 @@ fn incomplete_phase_staging_does_not_publish_or_replace_a_phase() {
     assert!(reopened.may_continue(2));
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_replay_keeps_parallel_reads_and_deduplicates_targeted_chat() {
+    struct Temporary(std::path::PathBuf);
+    impl Drop for Temporary {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    let nonce = crate::auth::pkce::random_token(16).unwrap();
+    let root = Temporary(std::env::temp_dir().join(format!("ansa-workflow-{nonce}")));
+    ansa_linux::fs::create_private_leaf(&root.0).unwrap();
+    let path = root.0.join("ledger");
+    let identity = RunId {
+        parent_session: "parent".into(),
+        run: "workflow".into(),
+    };
+    let plan = Plan::parse(
+        r#"{"schema_version":1,"summary":"Inspect two independent files","steps":[
+          {"id":"a","task":"Inspect a","access":"read","paths":["a"],"depends_on":[],"acceptance":"a"},
+          {"id":"b","task":"Inspect b","access":"read","paths":["b"],"depends_on":[],"acceptance":"b"},
+          {"id":"c","task":"Inspect c","access":"read","paths":["c"],"depends_on":[],"acceptance":"c"}]}"#,
+    )
+    .unwrap();
+    let context = RunContext {
+        prompt: "Inspect both".into(),
+        configuration: "{}".into(),
+        model_window: None,
+        handoff_tokens: None,
+        conversation_plan: true,
+        shared_coordinator: true,
+        host_checks_approved: false,
+        plus_profile: Some(r#"{"version":1,"strong":{"model":"strong","effort":null},"medium":{"model":"medium","effort":null},"weak":{"model":"weak","effort":null}}"#.into()),
+        check_timeout_ms: None,
+    };
+    let mut run = Run::create_with_context(
+        &path,
+        identity.clone(),
+        plan,
+        DispatchBudget {
+            started_at: 1,
+            deadline: 120,
+            submissions: 64,
+        },
+        Some(context),
+    )
+    .unwrap();
+    run.begin_plus_task("a".into()).unwrap();
+    run.begin_plus_task("b".into()).unwrap();
+    assert_eq!(run.begin_plus_task("c".into()), Err("run_plus_step"));
+
+    let source = Some("draft-chat-workflow-10".into());
+    let target = Some("b".into());
+    run.clarify_from(
+        "Check the last line too".into(),
+        source.clone(),
+        target.clone(),
+    )
+    .unwrap();
+    run.record_decision(ChildResult {
+        status: ChildStatus::Completed,
+        summary: "Check the last line of b".into(),
+        findings: vec!["The existing read scope allows this".into()],
+    })
+    .unwrap();
+    assert!(run.guidance("a", 0..1).is_empty());
+    assert_eq!(
+        run.guidance("b", 0..1)[0].summary,
+        "Check the last line of b"
+    );
+    drop(run);
+
+    let mut run = Run::open(&path, &identity).unwrap();
+    run.continue_run(&[]).unwrap();
+    assert_eq!(run.active_plus_tasks().collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(run.plus_decision_start("b"), Ok(0));
+    run.clarify_from("Check the last line too".into(), source.clone(), target)
+        .unwrap();
+    assert_eq!(
+        run.clarify_from("Different instruction".into(), source, Some("a".into())),
+        Err("run_clarification")
+    );
+    assert_eq!(run.clarifications().len(), 1);
+    assert!(run.guidance("a", 0..1).is_empty());
+    assert_eq!(run.guidance("b", 0..1).len(), 1);
 }

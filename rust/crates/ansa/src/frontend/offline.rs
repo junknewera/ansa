@@ -225,7 +225,14 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
         let repair_whitespace = user.starts_with("Исправьте в согласованных путях")
             && user.contains("git diff --check: report.txt:1: trailing whitespace.");
         let operation = if repair_whitespace
-            || user.starts_with("Синтетическая правка отчёта")
+            || ((user.starts_with("Синтетическая правка отчёта")
+                || (user.starts_with("Assigned task")
+                    && user.contains("Синтетическая правка отчёта")))
+                && request
+                    .tools
+                    .descriptors
+                    .iter()
+                    .any(|tool| tool.name == "edit_file"))
             || user.contains("Direct fixture report edit")
             || (single && user == "ORCHESTRATION_COMMAND_FIXTURE")
         {
@@ -318,7 +325,7 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
                     call.starts_with("orch_read_file_") && output.text_field("content").is_ok_and(|diff| diff.contains("-before fixture") && diff.contains("+after fixture"))
                 };
             }
-            serde_json::json!({"status": if success { "completed" } else { "blocked" }, "summary":"Синтетический результат проверки", "findings":[]}).to_string()
+            serde_json::json!({"status": if success { "completed" } else { "blocked" }, "summary":"Синтетический результат проверки", "findings": if success { vec!["Fixture evidence"] } else { vec![] }}).to_string()
         },
         None if single && last.is_some_and(|item| {
             item.text_field("call_id")
@@ -392,7 +399,9 @@ fn orchestration_fixture(request: &Request, stop: &Cancel) -> Result<Option<Admi
                 .any(|step| step.text_field("access") == Ok("write"));
             plan = plan.with(
                 "requested_outcome",
-                s(if write {
+                s(if user.starts_with("Only propose a plan for this task.") {
+                    "plan_only"
+                } else if write {
                     "implementation"
                 } else {
                     "investigation"

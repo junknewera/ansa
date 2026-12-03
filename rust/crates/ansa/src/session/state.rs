@@ -34,10 +34,11 @@ use std::{
 pub const COMPACT_ITEM_THRESHOLD: usize = Request::MAX_ITEMS - 2 * 64 - 16;
 pub(crate) fn display_response(response: &AdmittedResponse) -> Result<String> {
     if response.request().epoch.exact_state.text_field("purpose") == Ok("orchestration_plan") {
-        Ok(format!(
-            "**Proposed plan**\n\n{}",
-            response.orchestration_plan()?.markdown()
-        ))
+        let plan = response.orchestration_plan()?;
+        if plan.is_plan_only() && (plan.steps().is_empty() || plan.chat_handoff().is_some()) {
+            return Ok(plan.summary().into());
+        }
+        Ok(format!("**Proposed plan**\n\n{}", plan.markdown()))
     } else {
         response_text(response)
     }
@@ -1768,7 +1769,15 @@ impl State {
                     "session_handoff",
                 )?;
             } else if mode != AgentMode::OrchestrationChat {
-                self.user_mode = mode;
+                // A workflow draft has an empty tool catalog even when the
+                // conversation is in Plus. Restore the editor mode separately.
+                self.user_mode = if event.has("draft")
+                    && (turn.starts_with("draft-plus-") || turn.starts_with("draft-chat-"))
+                {
+                    AgentMode::LeadPlus
+                } else {
+                    mode
+                };
             }
             let draft = if event.has("draft") {
                 let draft = PlanDraft::load(event.field("draft")?)?;

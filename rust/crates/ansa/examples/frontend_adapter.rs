@@ -59,7 +59,7 @@ fn command(c: &RuntimeCommand) -> Result<Json> {
     match &c.payload {
         CommandPayload::SubmitImages(_, _) => return Err("image_submit_unavailable_in_jsonl"),
         CommandPayload::Handoff(_)
-        | CommandPayload::DraftPlan(_, _)
+        | CommandPayload::DraftPlan(..)
         | CommandPayload::SubmitWithRoles(..)
         | CommandPayload::ResumeUnknown(..) => {
             return Err("internal_command");

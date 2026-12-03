@@ -142,7 +142,7 @@ def check_composer(binary):
             command("/attach file with spaces.png", "Image attached (1)")
             image.unlink()
             rejected = "/propose Verify the fixture"
-            command(rejected, "Send or clear attachments")
+            command(rejected, "Use Orchestrate+ for team work")
             screen.send(b"\x7f" * len(rejected))  # Keep the photo before the rejected command.
             submit("/orchestrate")
             until(screen, lambda _: screen.vt.line(-2).strip().startswith("Orchestrate ·"),

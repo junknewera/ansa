@@ -93,6 +93,8 @@ fn view(
         completed_steps: Default::default(),
         reviewing: false,
         clarification_pending: false,
+        clarification_rejection: None,
+        shared_coordinator: context.shared_coordinator,
         pause_reason: None,
         agents,
     })
