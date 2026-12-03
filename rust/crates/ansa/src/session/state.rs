@@ -33,7 +33,9 @@ use std::{
 };
 pub const COMPACT_ITEM_THRESHOLD: usize = Request::MAX_ITEMS - 2 * 64 - 16;
 pub(crate) fn display_response(response: &AdmittedResponse) -> Result<String> {
-    if response.request().epoch.exact_state.text_field("purpose") == Ok("orchestration_plan") {
+    if response.calls().is_empty()
+        && response.request().epoch.exact_state.text_field("purpose") == Ok("orchestration_plan")
+    {
         let plan = response.orchestration_plan()?;
         if plan.is_plan_only() && (plan.steps().is_empty() || plan.chat_handoff().is_some()) {
             return Ok(plan.summary().into());
@@ -97,6 +99,7 @@ pub(crate) struct CompletedDraft {
     pub(crate) read_only: bool,
     pub(crate) skill: Option<String>,
     pub(crate) profile: Option<crate::orchestration::profile::RoleProfile>,
+    pub(crate) read_skill_context: bool,
 }
 
 impl PlanDraft {
@@ -909,6 +912,7 @@ impl State {
                     read_only: turn.receipt.mode.read_only(),
                     skill: draft.skill.clone(),
                     profile: draft.role_profile()?,
+                    read_skill_context: draft.read_skill_context,
                 })
             })
             .transpose()?;
@@ -1065,21 +1069,30 @@ impl State {
     ) -> Result<Request> {
         let policy = PromptPolicy::resolve(&self.epoch.exact_state)?;
         let (epoch, tools) = if let Some(draft) = draft {
-            let provenance = Json::object(vec![
+            let mut provenance = Json::object(vec![
                 ("base_epoch", Json::string(&self.epoch.id)?),
                 ("base_state", self.epoch.exact_state.clone()),
                 ("instructions", Json::string(&draft.instructions)?),
                 ("format", Json::string(draft.format.name())?),
                 ("purpose", Json::string("orchestration_plan")?),
             ])?;
-            let empty = crate::tools::registry::Registry::new().snapshot();
+            let tools = if draft.read_skill_context {
+                let skills = crate::tools::skills::planning_advertisement(&self.plan_tools)?;
+                provenance = provenance.with("tools_revision", Json::string(&skills.revision)?)?;
+                skills
+            } else {
+                crate::tools::registry::Registry::new()
+                    .snapshot()
+                    .advertisement()
+                    .clone()
+            };
             (
                 Epoch {
                     id: sha256(provenance.dump().as_bytes()),
                     instructions: format!("{}{}", self.epoch.instructions, draft.instructions),
                     exact_state: provenance,
                 },
-                empty.advertisement().clone(),
+                tools,
             )
         } else if internal {
             let stopped = stopped_handoff(text);
@@ -2050,7 +2063,10 @@ impl State {
                             Arc::make_mut(message).state = "delivered".into();
                         }
                     }
-                    if current.receipt.draft.is_some() && current.receipt.mode == AgentMode::Plan {
+                    if response.calls().is_empty()
+                        && current.receipt.draft.is_some()
+                        && current.receipt.mode == AgentMode::Plan
+                    {
                         need(
                             response.orchestration_plan()?.is_read_only(),
                             "plan_mode_read_only",

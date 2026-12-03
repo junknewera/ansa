@@ -817,6 +817,13 @@ struct DraftCancellation {
     posting: bool,
 }
 
+#[derive(Default)]
+struct PlanOptions {
+    skill: Option<String>,
+    repair: bool,
+    read_skill_context: bool,
+}
+
 enum FileValue {
     Listing(FileListing),
     Document(FileDocument),
@@ -1268,7 +1275,7 @@ struct Workbench {
     agent_summaries_loading: bool,
     agent_summaries_pending: bool,
     refinement: Option<(String, bool, Option<String>)>,
-    plan_after_roles: Option<(String, Option<String>, bool)>,
+    plan_after_roles: Option<(String, PlanOptions)>,
     menu: Option<Menu>,
     completion: Option<Completion>,
     mention_listing: Option<(String, String, Option<FileListing>)>,
@@ -2817,13 +2824,7 @@ impl Workbench {
         true
     }
 
-    fn start_orchestration_plan(
-        &mut self,
-        text: &str,
-        skill: Option<String>,
-        repair: bool,
-        io: &Io,
-    ) -> bool {
+    fn start_orchestration_plan(&mut self, text: &str, options: PlanOptions, io: &Io) -> bool {
         let state = &self.slots[self.current].state;
         let workflow = state.mode == AgentMode::LeadPlus;
         if state.attachment_loading || (!workflow && state.has_attachments()) {
@@ -2868,7 +2869,7 @@ impl Workbench {
                 Ok(Some(profile)) => Some(profile),
                 Ok(None) => {
                     if self.open_role_picker(io) {
-                        self.plan_after_roles = Some((text.into(), skill, repair));
+                        self.plan_after_roles = Some((text.into(), options));
                     }
                     return false;
                 }
@@ -2883,6 +2884,11 @@ impl Workbench {
         } else {
             None
         };
+        let PlanOptions {
+            skill,
+            repair,
+            read_skill_context,
+        } = options;
         let (previous_prompt, read_only, skill) = self.refinement.as_ref().map_or_else(
             || {
                 (
@@ -2916,6 +2922,7 @@ impl Workbench {
             workflow,
         );
         if workflow {
+            draft.read_skill_context = read_skill_context;
             draft.instructions.push_str(concat!(
                 "\nFor this chat turn, decide from the user's intent whether to answer, ",
                 "present a plan, or carry out work. Answer conversational questions and ask ",
@@ -3508,13 +3515,13 @@ impl Workbench {
                 self.report(io, "Send skills as a chat task outside the plan proposal");
                 return (false, false);
             }
-            self.route_text(&prompt, io)
+            self.route_text(&prompt, true, io)
         } else {
-            self.route_text(text, io)
+            self.route_text(text, false, io)
         }
     }
 
-    fn route_text(&mut self, text: &str, io: &Io) -> (bool, bool) {
+    fn route_text(&mut self, text: &str, read_skill_context: bool, io: &Io) -> (bool, bool) {
         if !text.trim_start().starts_with('/') && !text.trim().is_empty() {
             let slot = &mut self.slots[self.current];
             if text.trim() != "?" && slot.state.followup_target().is_some() {
@@ -3542,7 +3549,11 @@ impl Workbench {
             && !text.trim().is_empty()
             && self.refinement.is_none()
         {
-            return (self.start_orchestration_plan(text, None, false, io), false);
+            let options = PlanOptions {
+                read_skill_context,
+                ..PlanOptions::default()
+            };
+            return (self.start_orchestration_plan(text, options, io), false);
         }
         if !text.trim_start().starts_with('/')
             && !text.trim().is_empty()
@@ -3562,7 +3573,15 @@ impl Workbench {
                 || delegation.is_some())
         {
             return (
-                self.start_orchestration_plan(text, delegation, false, io),
+                self.start_orchestration_plan(
+                    text,
+                    PlanOptions {
+                        skill: delegation,
+                        read_skill_context,
+                        ..PlanOptions::default()
+                    },
+                    io,
+                ),
                 false,
             );
         }
@@ -3809,7 +3828,11 @@ impl Workbench {
                 let expanded = commands::invoke_skills(&slot.skill_commands, task);
                 let task = expanded.as_deref().unwrap_or(task);
                 if mode == AgentMode::LeadPlus {
-                    (self.start_orchestration_plan(task, None, false, io), false)
+                    let options = PlanOptions {
+                        read_skill_context: expanded.is_some(),
+                        ..PlanOptions::default()
+                    };
+                    (self.start_orchestration_plan(task, options, io), false)
                 } else {
                     self.lead_message(task, mode, io)
                 }
@@ -3892,7 +3915,10 @@ impl Workbench {
                                 | "/autocompact"
                         ))
                 {
-                    return (self.start_orchestration_plan(text, None, false, io), false);
+                    return (
+                        self.start_orchestration_plan(text, PlanOptions::default(), io),
+                        false,
+                    );
                 }
                 if !text.starts_with('/')
                     && self
@@ -4775,8 +4801,11 @@ impl Workbench {
                             self.refinement = None;
                             if self.start_orchestration_plan(
                                 &proposal.prompt,
-                                proposal.skill.clone(),
-                                true,
+                                PlanOptions {
+                                    skill: proposal.skill.clone(),
+                                    repair: true,
+                                    read_skill_context: proposal.read_skill_context(),
+                                },
                                 io,
                             ) {
                                 if let Some(context) = &mut self.planning_context {
@@ -5283,8 +5312,8 @@ impl Workbench {
                 Ok(()) => {
                     self.menu = None;
                     let pending = self.plan_after_roles.take();
-                    if let Some((prompt, skill, repair)) = pending {
-                        self.start_orchestration_plan(&prompt, skill, repair, io);
+                    if let Some((prompt, options)) = pending {
+                        self.start_orchestration_plan(&prompt, options, io);
                     } else {
                         self.report(io, "Orchestrate+ role models saved");
                     }
@@ -5939,8 +5968,11 @@ impl Workbench {
                             self.refinement = None;
                             self.start_orchestration_plan(
                                 &proposal.prompt,
-                                proposal.skill,
-                                true,
+                                PlanOptions {
+                                    read_skill_context: proposal.read_skill_context(),
+                                    skill: proposal.skill,
+                                    repair: true,
+                                },
                                 io,
                             );
                         }

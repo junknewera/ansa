@@ -985,6 +985,15 @@ impl Owner {
                     delegate(&request, roles.as_ref(), invocation, stop)
                 }),
             )?
+        } else if current
+            .receipt
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.read_skill_context)
+        {
+            self.plan_tools
+                .compatible(&current.next.tools)
+                .ok_or("runtime_plan_skill_tools")?
         } else if current.next.tools.revision == self.plan_tools.advertisement().revision {
             self.plan_tools.clone()
         } else {
@@ -2674,7 +2683,8 @@ impl Owner {
                     Err(code) => self.pause(code),
                     Ok(ProviderValue::Response(response)) => {
                         let current = self.state.turn.as_ref().ok_or("runtime_turn")?;
-                        if current.receipt.draft.is_some()
+                        if response.calls().is_empty()
+                            && current.receipt.draft.is_some()
                             && current.receipt.mode == AgentMode::Plan
                             && !response.orchestration_plan()?.is_read_only()
                         {
@@ -3440,6 +3450,7 @@ async fn native_draft_keeps_compacted_context_and_cancels_with_submit_queue_full
                 previous_prompt: None,
                 skill: None,
                 profile: None,
+                read_skill_context: false,
             }),
             Vec::new(),
         );

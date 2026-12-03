@@ -779,6 +779,7 @@ impl Factory {
             previous_prompt: None,
             skill: None,
             profile: None,
+            read_skill_context: false,
         }
     }
 

@@ -118,6 +118,7 @@ pub struct PlanDraft {
     pub(crate) previous_prompt: Option<String>,
     pub(crate) skill: Option<String>,
     pub(crate) profile: Option<String>,
+    pub(crate) read_skill_context: bool,
 }
 
 impl PlanDraft {
@@ -134,6 +135,9 @@ impl PlanDraft {
         }
         if let Some(profile) = &self.profile {
             fields.push(("profile", Json::string(profile)?));
+        }
+        if self.read_skill_context {
+            fields.push(("read_skill_context", Json::parse("true")?));
         }
         Json::object(fields)
     }
@@ -156,6 +160,8 @@ impl PlanDraft {
             previous_prompt: optional_text("previous_prompt")?,
             skill: optional_text("skill")?,
             profile: optional_text("profile")?,
+            read_skill_context: value.has("read_skill_context")
+                && value.field("read_skill_context")?.boolean()?,
         })
     }
 }

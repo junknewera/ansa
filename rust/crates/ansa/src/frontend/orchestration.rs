@@ -66,6 +66,12 @@ impl Proposal {
         turn.starts_with("draft-revise-") || turn.starts_with("draft-plus-revise-")
     }
 
+    pub(super) fn read_skill_context(&self) -> bool {
+        self.seed
+            .draft_plan()
+            .is_some_and(|draft| draft.read_skill_context)
+    }
+
     pub(super) fn can_request_implementation(&self) -> bool {
         self.profile.is_some()
             && !self.read_only
